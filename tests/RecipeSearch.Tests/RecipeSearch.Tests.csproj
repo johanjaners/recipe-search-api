@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\RecipeSearch.Baseline\RecipeSearch.Baseline.csproj" />
     <ProjectReference Include="..\..\src\RecipeSearch.Api\RecipeSearch.Api.csproj" />
     <ProjectReference Include="..\..\src\RecipeSearch.Application\RecipeSearch.Application.csproj" />
     <ProjectReference Include="..\..\src\RecipeSearch.Domain\RecipeSearch.Domain.csproj" />
