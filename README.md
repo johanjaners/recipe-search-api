@@ -212,9 +212,9 @@ Tests verify:
 
 ## Reproducible search baseline
 
-The [search baseline](docs/search-baseline.md) measures PostgreSQL retrieval
-and deterministic ranking on a small synthetic fixture, for comparison with
-future retrieval changes. Hard ingredient exclusions are not implemented.
+The [search baseline](docs/search-baseline.md) records PostgreSQL retrieval
+and C# ranking latency, candidate counts, and ranked recipe IDs on a fixed
+synthetic dataset for comparison with future search changes.
 
 ---
 

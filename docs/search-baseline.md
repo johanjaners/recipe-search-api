@@ -1,8 +1,10 @@
-# Search baseline
+# Reproducible search baseline
 
-This baseline measures the current full-corpus PostgreSQL retrieval and
-deterministic C# ranking before candidate filtering. It uses six synthetic
-recipes and four labeled queries; it does not measure live AI interpretation.
+This baseline records retrieval and ranking latency, candidate counts, and
+ranked results before introducing SQL candidate filtering. It runs four labeled
+search queries against six synthetic recipes in a local PostgreSQL Docker
+container.
+
 The hard-exclusion label is an evaluation constraint, not an implemented
 filter. Do not use this baseline as evidence of allergy safety.
 
@@ -58,19 +60,25 @@ on disconnect; it does not alter the persistent schema.
 ## Method and metrics
 
 The fixture has exact, partial, pretranslated Swedish, and hard-exclusion
-cases. The translated query uses fixed English interpretation rather than an
-Azure OpenAI call. Each case gets 10 untimed warmups and 100 sequential samples
-on one open connection. Retrieval measures the existing EF repository's query
-and materialization of all recipes. Scoring measures the existing C# ranker
-over those candidates. Combined measures both stages together; connection
-setup, seeding, and model latency are excluded.
+cases. The Swedish case uses a fixed English interpretation.
 
 The JSON report includes input character count, interpreted queries, relevant
 and top IDs, candidates, recall@10, exclusion violations, and the repository
 query's `EXPLAIN (ANALYZE, BUFFERS)` plan. Recall@10 is the fraction of labeled
-relevant IDs in the top 10. For each stage, p50 and p95 are the 50th and 95th
-nearest-rank elapsed-time percentiles in milliseconds. These show typical and
-slower sampled latency, respectively, not a production latency guarantee.
+relevant IDs in the top 10.
+
+### Latency benchmark
+
+Each case gets 10 untimed warmups and 100 sequential samples on one open
+connection. Retrieval latency covers the PostgreSQL query and EF Core row
+materialization. Ranking latency covers the deterministic C# ranker. Combined
+latency spans both stages per sample. Timing uses preinterpreted queries and
+starts after connection setup and seeding.
+
+p50 is the 50th-percentile latency. At least half the samples finish within
+that time. p95 is the corresponding threshold for 95%. With 100 samples sorted
+from fastest to slowest, the nearest-rank method selects the 50th value for
+p50 and the 95th for p95. Both are reported in milliseconds.
 
 ## Recorded results
 
