@@ -210,6 +210,14 @@ Tests verify:
 
 ---
 
+## Reproducible search baseline
+
+The [search baseline](docs/search-baseline.md) records PostgreSQL retrieval
+and C# ranking latency, candidate counts, and ranked recipe IDs on a fixed
+synthetic dataset for comparison with future search changes.
+
+---
+
 ## How to Run
 
 Run:
