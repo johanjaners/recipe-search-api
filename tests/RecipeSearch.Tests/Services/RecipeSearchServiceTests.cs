@@ -53,7 +53,7 @@ public class RecipeSearchServiceTests
 
         var repositoryMock = new Mock<IRecipeRepository>();
         repositoryMock
-            .Setup(x => x.GetAllAsync(It.IsAny<CancellationToken>()))
+            .Setup(x => x.GetCandidatesAsync(interpretedQuery, It.IsAny<CancellationToken>()))
             .ReturnsAsync(recipes);
 
         var rankingServiceMock = new Mock<IRecipeRankingService>();
@@ -78,7 +78,7 @@ public class RecipeSearchServiceTests
             Times.Once);
 
         repositoryMock.Verify(
-            x => x.GetAllAsync(It.IsAny<CancellationToken>()),
+            x => x.GetCandidatesAsync(interpretedQuery, It.IsAny<CancellationToken>()),
             Times.Once);
 
         rankingServiceMock.Verify(
@@ -119,7 +119,7 @@ public class RecipeSearchServiceTests
 
         var repositoryMock = new Mock<IRecipeRepository>();
         repositoryMock
-            .Setup(x => x.GetAllAsync(It.IsAny<CancellationToken>()))
+            .Setup(x => x.GetCandidatesAsync(interpretedQuery, It.IsAny<CancellationToken>()))
             .ReturnsAsync(recipes);
 
         var rankingServiceMock = new Mock<IRecipeRankingService>();

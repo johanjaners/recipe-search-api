@@ -15,6 +15,7 @@ internal static class BaselineRunner
     {
         const int warmups = 10;
         const int samples = 100;
+        const int distractors = 2000;
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -28,6 +29,13 @@ internal static class BaselineRunner
             )
             """);
         db.Recipes.AddRange(BaselineFixture.Recipes);
+        db.Recipes.AddRange(Enumerable.Range(0, distractors).Select(i => new Recipe
+        {
+            Id = $"d{i:D5}",
+            Name = $"Vegetable dish {i}",
+            IngredientsRaw = "carrot\npotato",
+            Ingredients = ["carrot", "potato"]
+        }));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         await db.Database.ExecuteSqlRawAsync("""ANALYZE "Recipes" """);
@@ -37,52 +45,76 @@ internal static class BaselineRunner
         var reports = new List<object>();
         foreach (var item in BaselineFixture.Cases)
         {
-            var retrieval = new List<double>();
-            var scoring = new List<double>();
-            var combined = new List<double>();
-            IReadOnlyList<RankedRecipeResult> results = [];
-            var candidateCount = 0;
+            var full = new Measurements();
+            var filtered = new Measurements();
             for (var iteration = -warmups; iteration < samples; iteration++)
             {
-                var start = Stopwatch.GetTimestamp();
-                var candidates = await repository.GetAllAsync();
-                var retrieved = Stopwatch.GetTimestamp();
-                results = ranker.Rank(candidates, item.Query, BaselineFixture.Top);
-                var ranked = Stopwatch.GetTimestamp();
-                candidateCount = candidates.Count;
-                if (iteration >= 0)
+                // Alternate order to avoid consistently favoring either path.
+                if (iteration % 2 == 0)
                 {
-                    retrieval.Add(Stopwatch.GetElapsedTime(start, retrieved).TotalMilliseconds);
-                    scoring.Add(Stopwatch.GetElapsedTime(retrieved, ranked).TotalMilliseconds);
-                    combined.Add(Stopwatch.GetElapsedTime(start, ranked).TotalMilliseconds);
+                    await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
+                    await MeasureAsync(() => repository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
+                }
+                else
+                {
+                    await MeasureAsync(() => repository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
+                    await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
                 }
             }
 
-            var ids = results.Select(result => result.Recipe.Id).ToArray();
-            if (!ids.SequenceEqual(item.ExpectedBaselineIds) || candidateCount != BaselineFixture.Recipes.Count)
+            var ids = full.Results.Select(result => result.Recipe.Id).ToArray();
+            if (!ids.SequenceEqual(item.ExpectedBaselineIds) ||
+                full.CandidateCount != BaselineFixture.Recipes.Count + distractors ||
+                !SameResults(full.Results, filtered.Results))
             {
-                throw new InvalidOperationException($"Baseline mismatch for {item.Label}: candidates={candidateCount}, ids={string.Join(",", ids)}");
+                throw new InvalidOperationException($"Comparison mismatch for {item.Label}.");
             }
-            var excludedIds = item.ExcludedIngredient is null ? [] : results
+            if (item.Label == "exact" && filtered.CandidateCount >= full.CandidateCount)
+            {
+                throw new InvalidOperationException("The selective case did not reduce candidate transfers.");
+            }
+            var allResults = ranker.Rank(await repository.GetAllAsync(), item.Query, int.MaxValue);
+            var candidateResults = ranker.Rank(await repository.GetCandidatesAsync(item.Query), item.Query, int.MaxValue);
+            if (!SameResults(allResults, candidateResults))
+            {
+                throw new InvalidOperationException($"Full result comparison mismatch for {item.Label}.");
+            }
+
+            var excludedIds = item.ExcludedIngredient is null ? [] : full.Results
                 .Where(result => result.Recipe.Ingredients.Any(ingredient =>
                     ingredient.Contains(item.ExcludedIngredient, StringComparison.OrdinalIgnoreCase)))
                 .Select(result => result.Recipe.Id).ToArray();
             reports.Add(new
             {
                 item.Label, item.Input, inputCharacters = item.Input.Length, interpretedQuery = item.Query, item.RelevantIds,
-                topIds = ids, candidateCount, item.ExcludedIngredient, excludedIds,
+                topResults = full.Results.Select(result => new { result.Recipe.Id, result.Score }),
+                item.ExcludedIngredient, excludedIds,
                 recallAt10 = (double)item.RelevantIds.Count(ids.Contains) / item.RelevantIds.Length,
                 exclusionSatisfied = item.ExcludedIngredient is null ? (bool?)null : excludedIds.Length == 0,
-                retrievalMs = Percentiles(retrieval), scoringMs = Percentiles(scoring), combinedMs = Percentiles(combined)
+                full = full.Report(), filtered = filtered.Report(),
+                fullPlan = await ExplainAsync(db.Recipes.AsNoTracking().OrderBy(recipe => recipe.Id)),
+                filteredPlan = await ExplainAsync(repository.CandidateQuery(item.Query))
             });
+
+            async Task MeasureAsync(Func<Task<IReadOnlyList<Recipe>>> retrieve, Measurements measurement, bool record)
+            {
+                var start = Stopwatch.GetTimestamp();
+                var candidates = await retrieve();
+                var retrieved = Stopwatch.GetTimestamp();
+                var results = ranker.Rank(candidates, item.Query, BaselineFixture.Top);
+                var ranked = Stopwatch.GetTimestamp();
+                measurement.CandidateCount = candidates.Count;
+                measurement.Results = results;
+                if (record)
+                {
+                    measurement.Retrieval.Add(Stopwatch.GetElapsedTime(start, retrieved).TotalMilliseconds);
+                    measurement.Scoring.Add(Stopwatch.GetElapsedTime(retrieved, ranked).TotalMilliseconds);
+                    measurement.Combined.Add(Stopwatch.GetElapsedTime(start, ranked).TotalMilliseconds);
+                }
+            }
         }
 
-        var sql = db.Recipes.AsNoTracking().OrderBy(recipe => recipe.Id).ToQueryString();
-        await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS) " + sql, connection);
-        await using var reader = await explain.ExecuteReaderAsync();
-        var plan = new List<string>();
-        while (await reader.ReadAsync()) plan.Add(reader.GetString(0));
-
+        var edgeCases = await VerifyEdgeCasesAsync(db, repository, ranker);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             runtime = RuntimeInformation.FrameworkDescription,
@@ -90,19 +122,110 @@ internal static class BaselineRunner
             architecture = RuntimeInformation.ProcessArchitecture.ToString(),
             processorCount = Environment.ProcessorCount,
             postgresVersion = connection.PostgreSqlVersion.ToString(),
-            corpusSize = BaselineFixture.Recipes.Count,
+            corpusSize = BaselineFixture.Recipes.Count + distractors,
             top = BaselineFixture.Top,
             warmupsPerQuery = warmups,
             samplesPerQuery = samples,
             modelLatency = "not measured; fixed preinterpreted queries",
             cases = reports,
-            queryPlan = plan
+            edgeCasesVerified = edgeCases
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private static object Percentiles(List<double> values)
+    private static async Task<int> VerifyEdgeCasesAsync(
+        RecipeDbContext db, EfRecipeRepository repository, RecipeRankingService ranker)
     {
-        values.Sort();
-        return new { p50 = values[(int)Math.Ceiling(values.Count * 0.50) - 1], p95 = values[(int)Math.Ceiling(values.Count * 0.95) - 1] };
+        db.Recipes.AddRange(
+            new Recipe { Id = "e01", Name = "Plain", IngredientsRaw = "unrelated", Ingredients = ["hidden fish"] },
+            new Recipe { Id = "e02", Name = "Coconut milk special", IngredientsRaw = "unrelated", Ingredients = [] },
+            new Recipe { Id = "e03", Name = "Plain", IngredientsRaw = "unrelated", Ingredients = ["milk powder"] },
+            new Recipe { Id = "e04", Name = "Plain", IngredientsRaw = "raw-only %_\\ sauce", Ingredients = [] },
+            new Recipe { Id = "e05", Name = "Café FISH", IngredientsRaw = "unrelated", Ingredients = [] },
+            new Recipe { Id = "e06", Name = "Plain", IngredientsRaw = "unrelated", Ingredients = ["lime \"zest\""] },
+            new Recipe { Id = "e07", Name = "Plain", IngredientsRaw = "unrelated", Ingredients = ["crème"] },
+            new Recipe { Id = "e08", Name = "Plain", IngredientsRaw = "carrot\t", Ingredients = ["carrot"] });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var cases = new (InterpretedQuery Query, string ExpectedId, bool Fallback)[]
+        {
+            (new() { Ingredients = ["fish"] }, "e01", false),
+            (new() { Ingredients = ["coconut milk"] }, "e02", false),
+            (new() { Ingredients = ["coconut milk"] }, "e03", false),
+            (new() { Ingredients = ["  MiLk  "] }, "e03", false),
+            (new() { Keywords = ["%_\\"] }, "e04", false),
+            (new() { Keywords = ["FISH"] }, "e05", false),
+            (new() { Ingredients = ["\"zest\""] }, "e06", false),
+            (new() { Ingredients = ["crème"] }, "e07", true),
+            (new() { Ingredients = [" "] }, "e08", true),
+            (new() { Keywords = [""] }, "e08", true),
+            (new() { Keywords = ["carrot\t"] }, "e08", true),
+            (new() { Keywords = ["' OR 1=1 --"] }, "", false)
+        };
+        var all = await repository.GetAllAsync();
+        foreach (var (query, expectedId, fallback) in cases)
+        {
+            var candidates = await repository.GetCandidatesAsync(query);
+            var expected = ranker.Rank(all, query, int.MaxValue);
+            var actual = ranker.Rank(candidates, query, int.MaxValue);
+            if (!SameResults(expected, actual) ||
+                (expectedId.Length > 0 && !expected.Any(result => result.Recipe.Id == expectedId)) ||
+                (fallback && candidates.Count != all.Count))
+            {
+                throw new InvalidOperationException($"Candidate coverage mismatch for {JsonSerializer.Serialize(query)}.");
+            }
+        }
+        var emptyCandidates = await repository.GetCandidatesAsync(new InterpretedQuery());
+        if (emptyCandidates.Count != all.Count)
+        {
+            throw new InvalidOperationException("Empty query did not use the full-corpus fallback.");
+        }
+        var asciiCandidates = await repository.GetCandidatesAsync(new InterpretedQuery { Ingredients = ["fish"] });
+        if (!asciiCandidates.Any(recipe => recipe.Id == "e07"))
+        {
+            throw new InvalidOperationException("ASCII filtering did not retain the non-ASCII ingredient row.");
+        }
+        return cases.Length + 1;
+    }
+
+    private static bool SameResults(IReadOnlyList<RankedRecipeResult> left, IReadOnlyList<RankedRecipeResult> right) =>
+        left.Select(result => (result.Recipe.Id, result.Score))
+            .SequenceEqual(right.Select(result => (result.Recipe.Id, result.Score)));
+
+    private static async Task<List<string>> ExplainAsync(IQueryable<Recipe> query)
+    {
+        await using var command = query.CreateDbCommand();
+        command.CommandText = "EXPLAIN (ANALYZE, BUFFERS) " + command.CommandText;
+        await using var reader = await command.ExecuteReaderAsync();
+        var plan = new List<string>();
+        while (await reader.ReadAsync()) plan.Add(reader.GetString(0));
+        return plan;
+    }
+
+    private sealed class Measurements
+    {
+        public List<double> Retrieval { get; } = [];
+        public List<double> Scoring { get; } = [];
+        public List<double> Combined { get; } = [];
+        public int CandidateCount { get; set; }
+        public IReadOnlyList<RankedRecipeResult> Results { get; set; } = [];
+
+        public object Report() => new
+        {
+            candidateCount = CandidateCount,
+            retrievalMs = Percentiles(Retrieval),
+            scoringMs = Percentiles(Scoring),
+            combinedMs = Percentiles(Combined)
+        };
+
+        private static object Percentiles(List<double> values)
+        {
+            values.Sort();
+            return new
+            {
+                p50 = values[(int)Math.Ceiling(values.Count * 0.50) - 1],
+                p95 = values[(int)Math.Ceiling(values.Count * 0.95) - 1]
+            };
+        }
     }
 }
