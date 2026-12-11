@@ -14,7 +14,7 @@ public class RecipeSearchService(
         CancellationToken cancellationToken = default)
     {
         var interpretedQuery = await queryInterpretationService.InterpretAsync(query, cancellationToken);
-        var recipes = await recipeRepository.GetCandidatesAsync(interpretedQuery, cancellationToken);
+        var recipes = await recipeRepository.GetAllAsync(cancellationToken);
         var rankedResults = recipeRankingService.Rank(recipes, interpretedQuery, query.Top);
 
         return (interpretedQuery, rankedResults);

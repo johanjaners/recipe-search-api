@@ -1,18 +1,21 @@
 # Reproducible search baseline
 
-This benchmark compares full-corpus retrieval with PostgreSQL candidate
-filtering and unchanged C# ranking. Four labeled queries run on the same six
-synthetic recipes and 2,000 synthetic distractors in a disposable PostgreSQL
-container. It checks ordered IDs and scores, candidate counts, query plans,
-and warm retrieval and ranking latency.
+This report records an experimental comparison of full-corpus retrieval with
+PostgreSQL candidate filtering and unchanged C# ranking. Production search
+continues to use the full-corpus path: filtering reduced transferred rows but
+did not consistently improve combined latency. Four labeled queries run on
+the same six synthetic recipes and 2,000 synthetic distractors in a disposable
+PostgreSQL container. The benchmark checks ordered IDs and scores, candidate
+counts, query plans, and warm retrieval and ranking latency.
 
-The candidate query uses parameterized literal substring searches across names,
-raw ingredients, and parsed ingredient entries. It searches individual
-ingredient tokens as well as keywords, keeping a broad superset for the ranker.
-Empty, whitespace-only, control-character, and non-ASCII query terms use the
-full-corpus path. Non-ASCII recipe rows are retained when filtering ASCII terms
-because PostgreSQL and .NET case mappings can differ. This favors correctness
-over selectivity and does not change scoring or the API contract.
+The benchmark-only candidate query uses parameterized literal substring
+searches across names, raw ingredients, and parsed ingredient entries. It
+searches individual ingredient tokens as well as keywords, keeping a broad
+superset for the ranker. Empty, whitespace-only, control-character, and
+non-ASCII query terms use the full-corpus path. Non-ASCII recipe rows are
+retained when filtering ASCII terms because PostgreSQL and .NET case mappings
+can differ. This favors correctness over selectivity and does not change
+scoring or the API contract.
 
 The hard-exclusion label is an evaluation constraint, not an implemented
 filter. Do not use this baseline as evidence of allergy safety.
@@ -92,7 +95,7 @@ that time. p95 is the corresponding threshold for 95%. With 100 samples sorted
 from fastest to slowest, the nearest-rank method selects the 50th value for
 p50 and the 95th for p95. Both are reported in milliseconds.
 
-## Recorded comparison
+## Recorded experimental comparison
 
 One run on 2026-12-07 used .NET 10.0.8, Windows 10.0.26300 x64,
 Intel i7-1185G7 (8 logical processors), Docker PostgreSQL 17.12 image
@@ -116,8 +119,9 @@ latency claim; cold-cache and model latency were not measured.
 | hard exclusion | 19.60 / 30.49 | 19.98 / 30.88 | 001:8, 002:8, 003:4 |
 
 Both paths produced the same complete ordered IDs and scores for all four
-cases, and 13 edge cases passed. All labeled relevant IDs appeared in the top
-10. The hard-exclusion query still returned recipe 003 containing peanuts;
+cases, and 14 edge-case checks passed. All labeled relevant IDs appeared in
+the top 10.
+The hard-exclusion query still returned recipe 003 containing peanuts;
 exclusions remain unsupported.
 
 Both plans used an ordered primary-key index scan over 2,006 rows with 34 local

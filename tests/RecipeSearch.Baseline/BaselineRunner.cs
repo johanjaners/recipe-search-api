@@ -41,6 +41,7 @@ internal static class BaselineRunner
         await db.Database.ExecuteSqlRawAsync("""ANALYZE "Recipes" """);
 
         var repository = new EfRecipeRepository(db);
+        var candidateRepository = new CandidateRecipeRepository(db);
         var ranker = new RecipeRankingService();
         var reports = new List<object>();
         foreach (var item in BaselineFixture.Cases)
@@ -53,11 +54,11 @@ internal static class BaselineRunner
                 if (iteration % 2 == 0)
                 {
                     await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
-                    await MeasureAsync(() => repository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
+                    await MeasureAsync(() => candidateRepository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
                 }
                 else
                 {
-                    await MeasureAsync(() => repository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
+                    await MeasureAsync(() => candidateRepository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
                     await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
                 }
             }
@@ -74,7 +75,7 @@ internal static class BaselineRunner
                 throw new InvalidOperationException("The selective case did not reduce candidate transfers.");
             }
             var allResults = ranker.Rank(await repository.GetAllAsync(), item.Query, int.MaxValue);
-            var candidateResults = ranker.Rank(await repository.GetCandidatesAsync(item.Query), item.Query, int.MaxValue);
+            var candidateResults = ranker.Rank(await candidateRepository.GetCandidatesAsync(item.Query), item.Query, int.MaxValue);
             if (!SameResults(allResults, candidateResults))
             {
                 throw new InvalidOperationException($"Full result comparison mismatch for {item.Label}.");
@@ -93,7 +94,7 @@ internal static class BaselineRunner
                 exclusionSatisfied = item.ExcludedIngredient is null ? (bool?)null : excludedIds.Length == 0,
                 full = full.Report(), filtered = filtered.Report(),
                 fullPlan = await ExplainAsync(db.Recipes.AsNoTracking().OrderBy(recipe => recipe.Id)),
-                filteredPlan = await ExplainAsync(repository.CandidateQuery(item.Query))
+                filteredPlan = await ExplainAsync(candidateRepository.CandidateQuery(item.Query))
             });
 
             async Task MeasureAsync(Func<Task<IReadOnlyList<Recipe>>> retrieve, Measurements measurement, bool record)
@@ -114,7 +115,7 @@ internal static class BaselineRunner
             }
         }
 
-        var edgeCases = await VerifyEdgeCasesAsync(db, repository, ranker);
+        var edgeCases = await VerifyEdgeCasesAsync(db, repository, candidateRepository, ranker);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             runtime = RuntimeInformation.FrameworkDescription,
@@ -133,7 +134,10 @@ internal static class BaselineRunner
     }
 
     private static async Task<int> VerifyEdgeCasesAsync(
-        RecipeDbContext db, EfRecipeRepository repository, RecipeRankingService ranker)
+        RecipeDbContext db,
+        EfRecipeRepository repository,
+        CandidateRecipeRepository candidateRepository,
+        RecipeRankingService ranker)
     {
         db.Recipes.AddRange(
             new Recipe { Id = "e01", Name = "Plain", IngredientsRaw = "unrelated", Ingredients = ["hidden fish"] },
@@ -165,7 +169,7 @@ internal static class BaselineRunner
         var all = await repository.GetAllAsync();
         foreach (var (query, expectedId, fallback) in cases)
         {
-            var candidates = await repository.GetCandidatesAsync(query);
+            var candidates = await candidateRepository.GetCandidatesAsync(query);
             var expected = ranker.Rank(all, query, int.MaxValue);
             var actual = ranker.Rank(candidates, query, int.MaxValue);
             if (!SameResults(expected, actual) ||
@@ -175,17 +179,17 @@ internal static class BaselineRunner
                 throw new InvalidOperationException($"Candidate coverage mismatch for {JsonSerializer.Serialize(query)}.");
             }
         }
-        var emptyCandidates = await repository.GetCandidatesAsync(new InterpretedQuery());
+        var emptyCandidates = await candidateRepository.GetCandidatesAsync(new InterpretedQuery());
         if (emptyCandidates.Count != all.Count)
         {
             throw new InvalidOperationException("Empty query did not use the full-corpus fallback.");
         }
-        var asciiCandidates = await repository.GetCandidatesAsync(new InterpretedQuery { Ingredients = ["fish"] });
+        var asciiCandidates = await candidateRepository.GetCandidatesAsync(new InterpretedQuery { Ingredients = ["fish"] });
         if (!asciiCandidates.Any(recipe => recipe.Id == "e07"))
         {
             throw new InvalidOperationException("ASCII filtering did not retain the non-ASCII ingredient row.");
         }
-        return cases.Length + 1;
+        return cases.Length + 2;
     }
 
     private static bool SameResults(IReadOnlyList<RankedRecipeResult> left, IReadOnlyList<RankedRecipeResult> right) =>

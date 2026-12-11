@@ -82,7 +82,7 @@ subgraph Search_Flow["Search Flow"]
 direction LR
 R1["Request"] --> R2["Validation"]
 R2 --> R3["AI Query Interpretation"]
-R3 --> R4["PostgreSQL Candidate Retrieval"]
+R3 --> R4["Full-Corpus Recipe Retrieval"]
 R4 --> R5["Deterministic Ranking"]
 R5 --> R6["Top N Results"]
 R6 --> R7["Response"]
@@ -212,9 +212,11 @@ Tests verify:
 
 ## Reproducible search baseline
 
-The [search baseline](docs/search-baseline.md) compares full-corpus and
-PostgreSQL candidate retrieval, including ranked results, query plans, and
-retrieval and C# ranking latency on a synthetic dataset.
+Production search uses full-corpus retrieval. The [search benchmark](docs/search-baseline.md)
+records an experimental PostgreSQL candidate-filter comparison, including
+ranked results, query plans, and retrieval and C# ranking latency on synthetic
+data. Filtering reduced transfers but did not consistently improve combined
+latency, so it remains benchmark-only.
 
 ---
 
@@ -296,7 +298,7 @@ Expected normalized input:
 
 ## Current Limitations
 
-* candidate filtering may still scan the full database; uncertain inputs fall back to full-corpus retrieval
+* production search retrieves the full corpus before ranking
 * no semantic search
 * ranking is fully rule based
 
@@ -304,5 +306,5 @@ Expected normalized input:
 
 * add embeddings for recipes
 * implement semantic search with pgvector
-* evaluate indexing or schema changes against representative search workloads
+* evaluate experimental candidate filtering and indexing against representative search workloads
 * combine semantic retrieval with rule based filtering
