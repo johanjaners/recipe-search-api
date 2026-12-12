@@ -16,7 +16,7 @@ Recipe Search turns an ingredient list or a free-text query in any language into
 
 - The model's non-deterministic output stays at the edge. Everything after it is a pure function of the interpreted query and the recipes, so ranking is unit-testable with fixed input.
 - Each step can change on its own. Retrieval was compared with a PostgreSQL candidate filter without touching interpretation or scoring (see the [benchmark report](search-baseline.md)).
-- If Azure OpenAI fails or returns unusable output, interpretation falls back to the request's ingredients plus keywords split from the raw query, so search still runs.
+- If the chat-completion call or response processing throws, or the deserialized response is null, interpretation falls back to the request's ingredients plus keywords split from the raw query. Valid JSON with empty ingredient and keyword lists does not trigger this fallback.
 
 ## Request flow
 
