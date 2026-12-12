@@ -12,6 +12,20 @@ jobs:
   build-and-test:
     name: Build and test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: recipe_search_test
+          POSTGRES_USER: recipe_test
+          POSTGRES_PASSWORD: recipe_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U recipe_test -d recipe_search_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,4 +41,6 @@ jobs:
         run: dotnet restore RecipeSearch.sln
 
       - name: Test (Release)
+        env:
+          RECIPE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Database=recipe_search_test;Username=recipe_test;Password=recipe_test
         run: dotnet test RecipeSearch.sln --configuration Release --no-restore

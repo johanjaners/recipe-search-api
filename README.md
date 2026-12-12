@@ -1,15 +1,16 @@
 # Recipe Search API
 
-Find recipes from a list of ingredients or a free-text question in any language, ranked by a transparent scoring rule.
+Find recipes from a list of ingredients or a free-text question, with optional AI-assisted translation and transparent scoring.
 
 ## How it works
 
-An ASP.NET Core API receives the request and asks Azure OpenAI to translate and normalize it into English ingredients and keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. The API is unauthenticated, so Azure OpenAI is called only when `AzureOpenAI:AllowAnonymousInterpretation` is `true`; by default queries use deterministic keyword splitting. AI is used only for interpretation, so ranking is repeatable and unit-testable.
+An ASP.NET Core API receives the request and can use Azure OpenAI to translate and normalize it into English ingredients and keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. The unauthenticated API uses deterministic interpretation by default. AI requires an explicit opt-in and a shared daily attempt quota; see [usage controls](docs/usage.md#public-api-controls). AI is used only for interpretation, so ranking is repeatable and unit-testable.
 
 ```mermaid
 flowchart LR
     C["Client"] --> A["ASP.NET Core API"]
-    A --> O["Azure OpenAI: interpret query"]
+    A --> Q[("PostgreSQL: AI attempt quota")]
+    Q --> O["Azure OpenAI: optional interpretation"]
     A --> P[("PostgreSQL via EF Core: load recipes")]
     A --> R["C# ranker: score and sort"]
     R --> C
@@ -18,7 +19,7 @@ flowchart LR
 ## Try it
 
 - **Demo:** [Swagger UI](https://recipe-search-api-a8cwexa9fag3fyg2.westeurope-01.azurewebsites.net/swagger)
-- **Run locally:** needs a PostgreSQL database and an Azure OpenAI deployment; then `dotnet run --project src/RecipeSearch.Api` and open `http://localhost:5064/swagger`. See [setup and configuration](docs/usage.md#configure).
+- **Run locally:** needs PostgreSQL; Azure OpenAI is optional. Run `dotnet run --project src/RecipeSearch.Api` and open `http://localhost:5064/swagger`. See [setup and configuration](docs/usage.md#configure).
 
 ## Search path comparison
 

@@ -8,6 +8,7 @@ namespace RecipeSearch.Api.Data;
 public class RecipeDbContext(DbContextOptions<RecipeDbContext> options) : DbContext(options)
 {
     public DbSet<Recipe> Recipes => Set<Recipe>();
+    public DbSet<AiAttemptQuota> AiAttemptQuotas => Set<AiAttemptQuota>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -34,6 +35,12 @@ public class RecipeDbContext(DbContextOptions<RecipeDbContext> options) : DbCont
             entity.Property(recipe => recipe.PrepTime).IsRequired(false);
             entity.Property(recipe => recipe.Source).IsRequired(false);
             entity.Property(recipe => recipe.RecipeYield).IsRequired(false);
+        });
+
+        modelBuilder.Entity<AiAttemptQuota>(entity =>
+        {
+            entity.HasKey(quota => quota.Id);
+            entity.Property(quota => quota.Id).ValueGeneratedNever();
         });
     }
 }

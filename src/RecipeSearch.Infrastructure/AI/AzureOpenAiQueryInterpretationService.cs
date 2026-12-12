@@ -34,6 +34,15 @@ public class AzureOpenAiQueryInterpretationService(
                 ? BuildFallback(query)
                 : MapToInterpretedQuery(model);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (AiQuotaExceededException)
+        {
+            logger.LogInformation("The daily AI attempt quota is exhausted; using deterministic interpretation.");
+            return BuildFallback(query);
+        }
         catch (Exception ex)
         {
             logger.LogError(ex, "Azure OpenAI interpretation failed.");

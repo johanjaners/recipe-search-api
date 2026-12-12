@@ -13,6 +13,7 @@ namespace RecipeSearch.Api.Controllers;
 public class RecipeController(IRecipeSearchService recipeSearchService) : ControllerBase
 {
     [HttpPost("search")]
+    [RequestSizeLimit(16 * 1024)]
     [ProducesResponseType(typeof(RecipeSearchResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<ActionResult<RecipeSearchResponse>> Search(
@@ -28,6 +29,13 @@ public class RecipeController(IRecipeSearchService recipeSearchService) : Contro
         if (request.Top <= 0 || request.Top > 50)
         {
             return BadRequest("Top must be between 1 and 50.");
+        }
+
+        if (request.Query?.Length > 500 || request.Language?.Length > 35 ||
+            request.Ingredients?.Count > 20 ||
+            request.Ingredients?.Any(ingredient => ingredient?.Length > 100) == true)
+        {
+            return BadRequest("Search input exceeds the allowed limits.");
         }
 
         var searchQuery = new RecipeSearchQuery

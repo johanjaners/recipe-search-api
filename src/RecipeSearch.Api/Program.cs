@@ -1,9 +1,10 @@
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using RecipeSearch.Api;
 using RecipeSearch.Api.Data;
 using RecipeSearch.Api.Extensions;
 using RecipeSearch.Application.Interfaces;
+using RecipeSearch.Infrastructure.AI;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -19,21 +20,18 @@ if (string.IsNullOrWhiteSpace(connectionString))
     throw new InvalidOperationException("Missing ConnectionStrings:DefaultConnection");
 }
 
-builder.Services.AddDbContext<RecipeDbContext>(options =>
-    options.UseNpgsql(connectionString));
-
-builder.Services.AddRateLimiter(options =>
+var dailyLimit = builder.Configuration.GetValue("AzureOpenAI:DailyAttemptLimit", 100);
+if (dailyLimit is < 1 or > 100)
 {
-    options.AddFixedWindowLimiter("api", limiterOptions =>
-    {
-        limiterOptions.PermitLimit = 5;
-        limiterOptions.Window = TimeSpan.FromMinutes(1);
-        limiterOptions.QueueLimit = 0;
-        limiterOptions.AutoReplenishment = true;
-    });
+    throw new InvalidOperationException("AzureOpenAI:DailyAttemptLimit must be between 1 and 100.");
+}
 
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-});
+builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+builder.Services.AddDbContext<RecipeDbContext>((services, options) =>
+    options.UseNpgsql(services.GetRequiredService<NpgsqlDataSource>()));
+builder.Services.AddSingleton<IAiAttemptQuota>(services =>
+    new PostgresAiAttemptQuota(services.GetRequiredService<NpgsqlDataSource>(), dailyLimit));
+builder.Services.AddRequestControls(builder.Configuration);
 
 builder.Services.AddAzureOpenAI(builder.Configuration);
 builder.Services.AddApplicationServices(builder.Configuration);
@@ -49,6 +47,7 @@ await using (var scope = app.Services.CreateAsyncScope())
 
 app.UseSwagger();
 app.UseSwaggerUI();
+app.UseRequestControlsForwarding();
 app.UseHttpsRedirection();
 app.UseRateLimiter();
 app.MapControllers().RequireRateLimiting("api");

@@ -6,12 +6,12 @@ Full setup, configuration, tests, and request examples for Recipe Search. See th
 
 - .NET 10 SDK
 - A PostgreSQL database. The API applies EF Core migrations at startup, so the database must be reachable but needs no manual schema setup.
-- An Azure OpenAI chat deployment.
-- Docker, only to run the [search benchmark](search-baseline.md).
+- An Azure OpenAI chat deployment, only when AI interpretation is enabled.
+- Docker, only for the optional disposable database tests and [search benchmark](search-baseline.md).
 
 ## Configure
 
-The API reads the following settings and fails at startup (database) or on first use (Azure OpenAI) if one is missing. Store them as user secrets for local development:
+The API requires the database setting at startup. The Azure OpenAI settings are required only when AI interpretation is enabled. Store them as user secrets for local development:
 
 ```bash
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "<postgresql-connection-string>" --project src/RecipeSearch.Api
@@ -26,10 +26,25 @@ dotnet user-secrets set "AzureOpenAI:DeploymentName" "<deployment-name>" --proje
 | `AzureOpenAI:Endpoint` | Azure OpenAI resource endpoint |
 | `AzureOpenAI:ApiKey` | Azure OpenAI API key |
 | `AzureOpenAI:DeploymentName` | Chat model deployment name |
+| `AzureOpenAI:AllowAnonymousInterpretation` | `false` by default; `true` enables anonymous AI subject to the controls below |
+| `AzureOpenAI:DailyAttemptLimit` | Shared daily AI attempt limit, 1–100; defaults to 100 |
+| `ReverseProxy:KnownProxies:0`, etc. | Optional trusted proxy IP addresses used to read `X-Forwarded-For` |
 
 Environment variables work too, for example `AzureOpenAI__ApiKey` or `ConnectionStrings__DefaultConnection`. Never commit these values.
 
 The migrations create the schema but do not load recipes. Add recipe rows to the database yourself before searching.
+
+## Public API controls
+
+- Search requests are limited to a 16 KiB body, a 500-character query, 20 ingredients of 100 characters each, a 35-character language and `top` from 1 to 50. Longer input returns `400`, or `413` for an oversized body.
+- Each client IP is limited to 5 requests per minute **per application instance**; excess requests return `429`. Different instances do not share this rate limit.
+- Forwarded client addresses are ignored by default. To use `X-Forwarded-For`, configure the exact trusted proxy IPs as `ReverseProxy__KnownProxies__0`, `ReverseProxy__KnownProxies__1`, etc., and prevent direct traffic from bypassing those proxies. Only one forwarding hop is accepted, for both client address and scheme. Behind an unconfigured proxy, clients may share the proxy's limit. IIS's existing local scheme forwarding is retained without accepting its forwarded client address by default. Automatic `ForwardedHeaders_Enabled=true` is rejected at startup because it trusts unspecified proxies.
+- AI is off by default. When opted in, PostgreSQL atomically reserves one attempt before each model call. At most 100 reservations per UTC day are shared by instances using the same database. `AzureOpenAI__DailyAttemptLimit` can lower that limit to any integer from 1 to 100; configure the same value on all instances. A committed reservation remains consumed even if the model call fails or is cancelled. Reservations are charged when granted, so a call can cross the UTC-day boundary.
+- There are no automatic model retries; the total quota and model-call deadline is 15 seconds, with a maximum of 150 output tokens per completion. If the quota is exhausted, its database operation fails, or the AI call fails or times out, interpretation falls back to deterministic search terms. Recipe retrieval still requires the database. Client cancellation is propagated.
+
+The quota is an **attempt limit, not a monetary spending cap**. It applies only to updated instances sharing the same database, not other clients or deployments using the Azure resource. Database restores, inconsistent instance settings, deployment overlap, token counts, model prices and other Azure charges can affect costs. Keep AI disabled until the migration, rollout, proxy configuration and quota behavior are verified. The API applies migrations automatically at startup.
+
+For illustration only, at 100 attempts per day, 2,000 input and 150 output tokens per attempt, and hypothetical rates of $0.15 per million input tokens and $0.60 per million output tokens, model usage would be about **$0.039/day** or **$1.17 per 30 days**. Input tokens are not capped at 2,000 and actual model, region, pricing, usage and taxes may differ. This is not a maximum or a quote. Check [Azure OpenAI pricing](https://azure.microsoft.com/en-us/pricing/details/azure-openai/) and Azure cost monitoring for the actual deployment.
 
 ## Run
 
@@ -53,7 +68,18 @@ A hosted demo is linked from the [README](../README.md).
 dotnet test RecipeSearch.sln -c Release
 ```
 
-The unit tests cover search orchestration, ranking order, zero-score filtering, the top limit, and stronger-match priority. Pull requests to `main` run the same command in CI.
+The tests cover search behavior, input and rate limits, deterministic fallback, model-attempt handling and the shared quota. Pull requests to `main` run the tests with a disposable PostgreSQL service in CI.
+
+To run the PostgreSQL quota test locally, start a disposable database (the API itself does not need to be containerized):
+
+```bash
+docker run --rm --name recipe-search-quota-test -e POSTGRES_DB=recipe_search_test -e POSTGRES_USER=recipe_test -e POSTGRES_PASSWORD=recipe_test -p 127.0.0.1:55432:5432 -d postgres:16-alpine
+export RECIPE_TEST_POSTGRES='Host=127.0.0.1;Port=55432;Database=recipe_search_test;Username=recipe_test;Password=recipe_test'
+dotnet test RecipeSearch.sln -c Release
+docker stop recipe-search-quota-test
+```
+
+Wait for PostgreSQL to be ready before running the tests. These are synthetic test credentials. The test only accepts the loopback host and database name above and creates and drops its own isolated schema. Without the variable it is reported as skipped locally; in CI the variable is required.
 
 The latency benchmark and its disposable PostgreSQL setup are documented in [search-baseline.md](search-baseline.md#reproduce).
 
@@ -63,12 +89,12 @@ The latency benchmark and its disposable PostgreSQL setup are documented in [sea
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `ingredients` | string list | Optional if `query` is set |
-| `query` | string | Optional if `ingredients` is set |
-| `language` | string | Language of the input; defaults to `en` |
+| `ingredients` | string list | Optional if `query` is set; up to 20 items, 100 characters each |
+| `query` | string | Optional if `ingredients` is set; up to 500 characters |
+| `language` | string | Language of the input; defaults to `en`, up to 35 characters |
 | `top` | integer | Number of results, 1 to 50; defaults to 10 |
 
-A request needs at least one ingredient or a non-blank query. Otherwise, and for a `top` outside 1 to 50, the API returns `400`. Requests are rate-limited to 5 per minute, and further requests receive `429`.
+A request needs at least one ingredient or a non-blank query. Otherwise, and for an invalid limit, the API returns `400`. See [public API controls](#public-api-controls) for `413` and `429` responses.
 
 The response contains `normalizedIngredients`, `normalizedKeywords`, and `results`. Each result has `id`, `name`, `ingredients`, `url`, `prepTime`, `cookTime`, `source`, and `score`.
 
@@ -80,7 +106,7 @@ curl -X POST http://localhost:5064/api/Recipe/search \
   -d '{"ingredients": ["kyckling", "ris"], "query": "", "language": "sv", "top": 5}'
 ```
 
-Expected normalized terms in the response:
+With AI enabled and quota available, expected normalized terms include:
 
 ```json
 {
@@ -96,7 +122,7 @@ curl -X POST http://localhost:5064/api/Recipe/search \
   -d '{"ingredients": [], "query": "Jag vill laga något starkt med fisk och kokosmjölk", "language": "sv", "top": 5}'
 ```
 
-Expected normalized terms in the response (the model output can vary):
+With AI enabled and quota available, expected normalized terms include (model output can vary):
 
 ```json
 {

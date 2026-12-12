@@ -21,7 +21,7 @@ public static class ServiceCollectionExtensions
             var deployment = configuration["AzureOpenAI:DeploymentName"]
                 ?? throw new InvalidOperationException("Missing AzureOpenAI:DeploymentName");
 
-            return new AzureChatClient(endpoint, apiKey, deployment);
+            return new AzureChatClient(endpoint, apiKey, deployment, sp.GetRequiredService<IAiAttemptQuota>());
         });
 
         return services;
