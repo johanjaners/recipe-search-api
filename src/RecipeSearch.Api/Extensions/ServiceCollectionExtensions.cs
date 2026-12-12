@@ -27,10 +27,21 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    // The API has no authentication and its rate limiter is per instance, so Azure OpenAI
+    // is reachable only when the owner explicitly opts in; otherwise search is deterministic.
     public static IServiceCollection AddApplicationServices(
-        this IServiceCollection services)
+        this IServiceCollection services,
+        IConfiguration configuration)
     {
-        services.AddScoped<IQueryInterpretationService, AzureOpenAiQueryInterpretationService>();
+        if (configuration.GetValue<bool>("AzureOpenAI:AllowAnonymousInterpretation"))
+        {
+            services.AddScoped<IQueryInterpretationService, AzureOpenAiQueryInterpretationService>();
+        }
+        else
+        {
+            services.AddScoped<IQueryInterpretationService, DeterministicQueryInterpretationService>();
+        }
+
         services.AddScoped<IRecipeRankingService, RecipeRankingService>();
         services.AddScoped<IRecipeSearchService, RecipeSearchService>();
 

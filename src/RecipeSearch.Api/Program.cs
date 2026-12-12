@@ -36,7 +36,7 @@ builder.Services.AddRateLimiter(options =>
 });
 
 builder.Services.AddAzureOpenAI(builder.Configuration);
-builder.Services.AddApplicationServices();
+builder.Services.AddApplicationServices(builder.Configuration);
 builder.Services.AddScoped<IRecipeRepository, EfRecipeRepository>();
 
 var app = builder.Build();

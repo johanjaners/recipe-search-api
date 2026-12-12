@@ -108,21 +108,6 @@ public class AzureOpenAiQueryInterpretationService(
         };
     }
 
-    private static InterpretedQuery BuildFallback(RecipeSearchQuery query)
-    {
-        var keywords = query.OriginalQuery
-            .ToLowerInvariant()
-            .Split(new[] { ' ', ',', '.', '!', '?', ';', ':', '\n', '\r', '\t' }, StringSplitOptions.RemoveEmptyEntries)
-            .Where(x => x.Length > 2)
-            .Distinct()
-            .ToList();
-
-        return new InterpretedQuery
-        {
-            Ingredients = query.Ingredients,
-            Keywords = keywords,
-            TranslatedQuery = query.OriginalQuery,
-            DetectedLanguage = query.Language
-        };
-    }
+    private static InterpretedQuery BuildFallback(RecipeSearchQuery query) =>
+        DeterministicQueryInterpretationService.Interpret(query);
 }

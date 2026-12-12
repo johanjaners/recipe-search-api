@@ -4,7 +4,7 @@ Find recipes from a list of ingredients or a free-text question in any language,
 
 ## How it works
 
-An ASP.NET Core API receives the request and asks Azure OpenAI to translate and normalize it into English ingredients and keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. AI is used only for interpretation, so ranking is repeatable and unit-testable.
+An ASP.NET Core API receives the request and asks Azure OpenAI to translate and normalize it into English ingredients and keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. The API is unauthenticated, so Azure OpenAI is called only when `AzureOpenAI:AllowAnonymousInterpretation` is `true`; by default queries use deterministic keyword splitting. AI is used only for interpretation, so ranking is repeatable and unit-testable.
 
 ```mermaid
 flowchart LR
