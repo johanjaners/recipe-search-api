@@ -1,6 +1,6 @@
 # Architecture
 
-Recipe Search turns an ingredient list or a free-text query in any language into ranked recipes. Azure OpenAI interprets the query, PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker orders them. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
+Recipe Search turns an ingredient list or a free-text query into ranked recipes. Optional Azure OpenAI interpretation supports multilingual input; deterministic interpretation is the default. PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker orders them. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
 
 ## Design decision
 
@@ -8,7 +8,7 @@ Recipe Search turns an ingredient list or a free-text query in any language into
 
 **Design:** three separate steps, each behind its own abstraction in the Application layer.
 
-1. **Interpretation** (`IQueryInterpretationService`) is the only step that uses AI. It normalizes the input into English ingredients and keywords.
+1. **Interpretation** (`IQueryInterpretationService`) optionally uses AI to normalize input into English ingredients and keywords; the default is deterministic.
 2. **Retrieval** (`IRecipeRepository`) returns recipes from PostgreSQL.
 3. **Ranking** (`IRecipeRankingService`) scores recipes with fixed rules in C#.
 
@@ -35,8 +35,13 @@ sequenceDiagram
     A->>A: Validate and normalize request
     A->>S: SearchAsync(query)
     S->>I: InterpretAsync(query)
-    I->>O: Chat completion (JSON)
-    O-->>I: ingredients, keywords, translation
+    alt AI enabled and quota available
+        I->>P: Reserve one daily attempt
+        I->>O: Chat completion (JSON)
+        O-->>I: ingredients, keywords, translation
+    else AI disabled or unavailable
+        I->>I: Deterministic interpretation
+    end
     I-->>S: InterpretedQuery
     S->>R: GetAllAsync()
     R->>P: Select all recipes (EF Core)
@@ -56,8 +61,8 @@ The solution is split into four source projects plus tests (`src/` and `tests/`)
 
 ### API (`RecipeSearch.Api`)
 
-- Controller, request and response contracts, and request validation: at least one ingredient or a query, and `top` between 1 and 50. Blank ingredients are dropped and the language defaults to `en`.
-- Dependency injection, Swagger, and a fixed-window rate limit (5 requests per minute) on the controllers.
+- Controller, request and response contracts, and request validation including bounded input. Blank ingredients are dropped and the language defaults to `en`.
+- Dependency injection, Swagger, a per-client fixed-window rate limit, and a PostgreSQL-backed shared AI attempt quota.
 - The EF Core `RecipeDbContext`, migrations, and `EfRecipeRepository`, which implements the Application's repository contract.
 
 ### Application (`RecipeSearch.Application`)
@@ -81,7 +86,7 @@ The Azure OpenAI integration: `AzureChatClient` and `AzureOpenAiQueryInterpretat
 
 ## Query interpretation
 
-`AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the chat deployment. The client requests a JSON object at temperature 0.2 with at most 150 output tokens.
+When explicitly enabled, `AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the chat deployment. Before sending, the client atomically reserves one of at most 100 UTC-day attempts across instances sharing the PostgreSQL store. It uses no automatic retries and has a 15-second total deadline. The client requests a JSON object at temperature 0.2 with at most 150 output tokens. Exhausted quota, store failure, model failure or timeout causes deterministic interpretation. See [usage controls](usage.md#public-api-controls) for limits and deployment assumptions.
 
 The prompt asks the model to:
 
@@ -140,6 +145,6 @@ Pull requests to `main` run a Release build and test through `.github/workflows/
 - Retrieval loads the full recipe set before ranking.
 - Ranking is rule-based; there is no semantic search.
 - Exclusions in a query are not enforced.
-- Interpretation depends on Azure OpenAI, with only the simple fallback when it fails.
+- Multilingual AI interpretation requires an opt-in and falls back to simple deterministic interpretation when unavailable.
 
 Proposed next steps, not implemented: recipe embeddings with pgvector, semantic retrieval combined with rule-based filtering, and evaluating candidate filtering and indexing on a representative workload.
