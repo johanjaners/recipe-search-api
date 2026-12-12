@@ -1,310 +1,39 @@
 # Recipe Search API
 
-ASP.NET Core Web API for recipe search using ingredients and natural language queries.
+Find recipes from a list of ingredients or a free-text question in any language, ranked by a transparent scoring rule.
 
-The API supports deterministic recipe ranking and Azure OpenAI based multilingual query interpretation.
+## How it works
 
----
-
-## Live Demo
-
-Swagger UI:
-https://recipe-search-api-a8cwexa9fag3fyg2.westeurope-01.azurewebsites.net/swagger
-
----
-
-## Deployment
-
-Deployed on Azure App Service.
-
-Cloud resources used:
-
-- Azure App Service
-- PostgreSQL
-- Azure OpenAI
-
----
-
-## Project Overview
-
-This project provides a backend API for searching recipes from a recipe dataset.
-
-Supported search modes:
-
-- ingredient based search
-- free text search
-- mixed search
-- multilingual input
-
-The API includes:
-
-- AI based query interpretation
-- deterministic ranking
-- request validation
-- Swagger UI testing
-
-The system separates AI based query understanding from deterministic retrieval and ranking.
-
----
-
-## Architecture
-
-### System Diagram and Runtime Flow
+An ASP.NET Core API receives the request and asks Azure OpenAI to translate and normalize it into English ingredients and keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. AI is used only for interpretation, so ranking is repeatable and unit-testable.
 
 ```mermaid
 flowchart LR
-
-%% Client
-A["Client App | UI, Postman, Swagger"] --> B["API Layer | Controllers, DTOs, Validation, Rate Limiting"]
-
-%% API to Application
-B --> C["Application Layer | Search Orchestration, Ranking, Query Interpretation Abstraction"]
-
-%% Query Interpretation
-C -->|Query Interpretation| D["Infrastructure | Azure OpenAI Service | Translation, Ingredient Extraction, Keyword Extraction"]
-
-%% Domain
-C --> E["Domain Layer | Recipe, RecipeSearchQuery, InterpretedQuery, RankedRecipeResult"]
-
-%% Infrastructure
-E --> F["Infrastructure | PostgreSQL Repository, EF Core"]
-
-%% Database Startup
-subgraph Startup["Database Startup"]
-direction LR
-S1["App Service Starts"] --> S2["Apply EF Core migrations"]
-end
-
-S2 --> F
-
-%% Search Flow
-subgraph Search_Flow["Search Flow"]
-direction LR
-R1["Request"] --> R2["Validation"]
-R2 --> R3["AI Query Interpretation"]
-R3 --> R4["Full-Corpus Recipe Retrieval"]
-R4 --> R5["Deterministic Ranking"]
-R5 --> R6["Top N Results"]
-R6 --> R7["Response"]
-end
-
-B --> R1
-R7 --> A
+    C["Client"] --> A["ASP.NET Core API"]
+    A --> O["Azure OpenAI: interpret query"]
+    A --> P[("PostgreSQL via EF Core: load recipes")]
+    A --> R["C# ranker: score and sort"]
+    R --> C
 ```
 
-```text
-src/
- ├── RecipeSearch.Api
- ├── RecipeSearch.Application
- ├── RecipeSearch.Domain
- └── RecipeSearch.Infrastructure
+## Try it
 
-tests/
- └── RecipeSearch.Tests
-```
+- **Demo:** [Swagger UI](https://recipe-search-api-a8cwexa9fag3fyg2.westeurope-01.azurewebsites.net/swagger)
+- **Run locally:** needs a PostgreSQL database and an Azure OpenAI deployment; then `dotnet run --project src/RecipeSearch.Api` and open `http://localhost:5064/swagger`. See [setup and configuration](docs/usage.md#configure).
 
-### API
+## Search path comparison
 
-Responsible for:
+Two retrieval paths share the same C# ranker: loading every recipe, versus filtering in PostgreSQL and loading only candidates.
 
-- controllers
-- request and response DTOs
-- validation
-- Swagger configuration
-- dependency injection
+On a synthetic corpus of 2,006 recipes, filtering cut candidates from 2,006 to 2 or 3 per query and returned identical ranked results. Combined retrieval and ranking latency was mixed: at p50, filtering was faster in one of four cases, slower in two, and about equal in one. The application therefore **uses the full-corpus path by default**; filtering is benchmark-only. The [benchmark report](docs/search-baseline.md) has the workload, timings, and limits.
 
-### Application
+## Documentation
 
-Responsible for:
+- [Architecture](docs/architecture.md): layers, query interpretation, scoring rules, request flow, and deployment dependencies.
+- [Usage](docs/usage.md): setup, configuration, tests, and request examples.
+- [Search benchmark](docs/search-baseline.md): method, results, and reproduction steps.
 
-- search orchestration
-- ranking logic
-- service contracts
-- query interpretation abstraction
+## Limitations
 
-### Domain
-
-Contains:
-
-- Recipe
-- RecipeSearchQuery
-- InterpretedQuery
-- RankedRecipeResult
-
-### Infrastructure
-
-Responsible for:
-
-- PostgreSQL persistence through EF Core
-- Azure OpenAI query interpretation
-- external service integration
-
----
-
-## Ranking and Scoring
-
-Recipe search uses deterministic scoring.
-
-Each searched ingredient is scored by match strength:
-
-- `+6` exact ingredient phrase match
-- `+4` strong phrase or full token match within one ingredient line
-- `+1` weak partial token match
-
-Keywords are scored as:
-
-- `+3` keyword match in recipe name
-- `+2` keyword match in ingredients text
-
-An additional `+2` bonus is added if a searched ingredient is present in the recipe name.
-
-The final score is the sum of all matched rules.
-
-Results with score `0` are excluded.
-
-Results are returned in descending score order.
-
----
-
-## AI Usage
-
-AI is used only for query interpretation.
-
-This includes:
-
-- multilingual input normalization
-- translation to English search terms
-- ingredient extraction from free text
-- keyword extraction from recipe intent
-
-The prompt is designed to extract only retrieval relevant ingredients and recipe intent terms while excluding generic filler words and helper verbs.
-
-The AI output is converted into a structured query model containing:
-
-- normalized ingredients
-- normalized keywords
-- translated query
-- detected language
-
-Recipe retrieval and ranking remain deterministic.
-
----
-
-## Unit Tests
-
-Unit tests cover the core backend behavior.
-
-Covered components:
-
-- `RecipeSearchService`
-- `RecipeRankingService`
-
-Tests verify:
-
-- search orchestration
-- dependency interaction
-- ranking order
-- zero score filtering
-- top limit handling
-- stronger match prioritization
-
----
-
-## Reproducible search baseline
-
-Production search uses full-corpus retrieval. The [search benchmark](docs/search-baseline.md)
-records an experimental PostgreSQL candidate-filter comparison, including
-ranked results, query plans, and retrieval and C# ranking latency on synthetic
-data. Filtering reduced transfers but did not consistently improve combined
-latency, so it remains benchmark-only.
-
----
-
-## How to Run
-
-Run:
-
-```bash
-dotnet restore
-dotnet build
-dotnet run --project src/RecipeSearch.Api
-```
-
-Swagger:
-
-```text
-http://localhost:5064/swagger
-```
-
----
-
-## Configuration
-
-Required configuration includes a PostgreSQL connection string and Azure OpenAI settings.
-
-Example user secrets:
-
-```bash
-dotnet user-secrets set "ConnectionStrings:DefaultConnection" "<postgresql-connection-string>"
-dotnet user-secrets set "AzureOpenAI:Endpoint" "<endpoint>"
-dotnet user-secrets set "AzureOpenAI:ApiKey" "<api-key>"
-dotnet user-secrets set "AzureOpenAI:DeploymentName" "<deployment-name>"
-```
-
----
-
-## Example Requests
-
-### Ingredient normalization
-
-```json
-{
-    "ingredients": ["kyckling", "ris"],
-    "query": "",
-    "language": "sv",
-    "top": 5
-}
-```
-
-Expected normalized input:
-
-```json
-{
-    "normalizedIngredients": ["chicken", "rice"]
-}
-```
-
-### Multilingual free text interpretation
-
-```json
-{
-    "ingredients": [],
-    "query": "Jag vill laga något starkt med fisk och kokosmjölk",
-    "language": "sv",
-    "top": 5
-}
-```
-
-Expected normalized input:
-
-```json
-{
-    "normalizedIngredients": ["fish", "coconut milk"],
-    "normalizedKeywords": ["spicy"]
-}
-```
-
----
-
-## Current Limitations
-
-* production search retrieves the full corpus before ranking
-* no semantic search
-* ranking is fully rule based
-
-## Next Steps
-
-* add embeddings for recipes
-* implement semantic search with pgvector
-* evaluate experimental candidate filtering and indexing against representative search workloads
-* combine semantic retrieval with rule based filtering
+- Retrieval loads the full recipe set before ranking.
+- Ranking is rule-based; there is no semantic search.
+- Exclusions in a query, such as "no peanuts", are not enforced.
