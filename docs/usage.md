@@ -36,14 +36,19 @@ The migrations create the schema but do not load recipes. Add recipe rows to the
 
 ## Public API controls
 
-- Search requests are limited to a 16 KiB body, a 500-character query, 20 ingredients of 100 characters each, a 35-character language and `top` from 1 to 50. Longer input returns `400`, or `413` for an oversized body.
-- Each client IP is limited to 5 requests per minute **per application instance**; excess requests return `429`. Different instances do not share this rate limit.
-- Forwarded client addresses are ignored by default. To use `X-Forwarded-For`, configure the exact trusted proxy IPs as `ReverseProxy__KnownProxies__0`, `ReverseProxy__KnownProxies__1`, etc., and prevent direct traffic from bypassing those proxies. Only one forwarding hop is accepted, for both client address and scheme. Behind an unconfigured proxy, clients may share the proxy's limit. IIS's existing local scheme forwarding is retained without accepting its forwarded client address by default. Automatic `ForwardedHeaders_Enabled=true` is rejected at startup because it trusts unspecified proxies.
-- AI is off by default. When opted in, PostgreSQL atomically reserves one attempt before each model call. At most 100 reservations per UTC day are shared by instances using the same database. `AzureOpenAI__DailyAttemptLimit` can lower that limit to any integer from 1 to 100; configure the same value on all instances. A committed reservation remains consumed even if the model call fails or is cancelled. Reservations are charged when granted, so a call can cross the UTC-day boundary.
-- There are no automatic model retries; the total quota and model-call deadline is 15 seconds, with a maximum of 150 output tokens per completion. If the quota is exhausted, its database operation fails, or the AI call fails or times out, interpretation falls back to deterministic search terms. Recipe retrieval still requires the database. Client cancellation is propagated.
+| Control | Limit | Behavior |
+| --- | --- | --- |
+| Request size | 16 KiB body, 500-character query, 20 ingredients of 100 characters, 35-character language, `top` 1-50 | `400`, or `413` for an oversized body |
+| Rate limit | 5 requests per minute per client IP, per instance | `429`. Instances do not share it |
+| Anonymous AI | `AzureOpenAI__AllowAnonymousInterpretation`, default `false` | Deterministic search terms when off |
+| Daily AI attempts | `AzureOpenAI__DailyAttemptLimit`, 1-100, default 100, shared per database | Deterministic search terms when exhausted |
+| Model call | 15-second deadline for quota and model, 150 output tokens, no retries | Deterministic search terms on failure or timeout |
 
-The quota is an **attempt limit, not a monetary spending cap**. It applies only to updated instances sharing the same database, not other clients or deployments using the Azure resource. Database restores, inconsistent instance settings, deployment overlap, token counts, model prices and other Azure charges can affect costs. Keep AI disabled until the migration, rollout, proxy configuration and quota behavior are verified. The API applies migrations automatically at startup.
-
+- Set the same `DailyAttemptLimit` on all instances.
+- Forwarded client addresses are ignored by default. To trust `X-Forwarded-For`, set the exact proxy IPs as `ReverseProxy__KnownProxies__0`, `__1`, etc. One forwarding hop is accepted. `ForwardedHeaders_Enabled=true` is rejected at startup.
+- Recipe retrieval always requires the database.
+- The quota is an **attempt limit, not a monetary cap**. It excludes other users of the Azure resource, and token counts and model prices still affect cost.
+- Keep anonymous AI off until the migration, proxy configuration and quota behavior are verified. See [quota architecture](architecture.md#shared-postgresql-quota-and-concurrency).
 For illustration only, assume GPT-4.1-mini regional Standard in East US, 100 model calls per day for 30 days, and no cached input. The [Microsoft retail price meters](<https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20%27eastus%27%20and%20contains(meterName%2C%27gpt%204.1%20mini%27)>) listed $0.44 per million input tokens and $1.76 per million output tokens on 12 December 2026. At 2,000 input and 150 output tokens per call, the calculation is `3,000 × (2,000 × $0.44 + 150 × $1.76) / 1,000,000`, or approximately **$3.43 per 30 days**. At a hypothetical 300 input and 50 output tokens per call, the same calculation gives **$0.66 per 30 days**.
 
 These are scenarios, not measurements, maximums or quotes. The application limits request size, not input tokens to 2,000, and a different model, usage mix, region, pricing agreement or cached input changes the result. Taxes, hosting and other Azure usage are excluded. Check [Azure OpenAI pricing](https://azure.microsoft.com/en-us/pricing/details/azure-openai/) and Azure cost monitoring for the actual deployment.

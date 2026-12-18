@@ -1,14 +1,14 @@
 # Architecture
 
-Recipe Search turns an ingredient list or a free-text query into ranked recipes. Optional Azure OpenAI interpretation supports multilingual input; deterministic interpretation is the default. PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker orders them. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
+Recipe Search is a multilingual recipe-search API and portfolio project. Azure OpenAI can interpret free-text input as normalized recipe ingredients and keywords; PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker produces explainable results. Model calls are off by default for the unauthenticated runtime. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
 
 ## Design decision
 
-**Requirement:** accept multilingual, free-form input while keeping the ranking of recipes explainable and repeatable.
+**Requirement:** demonstrate Azure OpenAI interpretation of multilingual, free-form recipe queries while keeping retrieval and ranking explainable, bounded, and repeatable.
 
 **Design:** three separate steps, each behind its own abstraction in the Application layer.
 
-1. **Interpretation** (`IQueryInterpretationService`) optionally uses AI to normalize input into English ingredients and keywords; the default is deterministic.
+1. **Interpretation** (`IQueryInterpretationService`) uses Azure OpenAI to translate and normalize input into English ingredients and keywords. The anonymous API's explicit opt-in selects this AI path; the deterministic interpreter is the default and fallback.
 2. **Retrieval** (`IRecipeRepository`) returns recipes from PostgreSQL.
 3. **Ranking** (`IRecipeRankingService`) scores recipes with fixed rules in C#.
 
@@ -16,7 +16,59 @@ Recipe Search turns an ingredient list or a free-text query into ranked recipes.
 
 - The model's non-deterministic output stays at the edge. Everything after it is a pure function of the interpreted query and the recipes, so ranking is unit-testable with fixed input.
 - Each step can change on its own. Retrieval was compared with a PostgreSQL candidate filter without touching interpretation or scoring (see the [benchmark report](search-baseline.md)).
-- If the chat-completion call or response processing throws, or the deserialized response is null, interpretation falls back to the request's ingredients plus keywords split from the raw query. Valid JSON with empty ingredient and keyword lists does not trigger this fallback.
+- If the shared quota is exhausted or unavailable, the chat-completion call fails or times out, response processing throws, or the deserialized response is null, interpretation falls back to request ingredients plus keywords split from the raw query. Caller cancellation propagates. Valid JSON with empty ingredient and keyword lists remains a valid AI result and does not trigger fallback.
+
+## Component boundaries
+
+The AI path crosses explicit ownership boundaries. The API owns HTTP policy, configuration and composition; the Application service orchestrates interfaces; Infrastructure owns the Azure OpenAI client and interpretation; API/Data implements the quota and recipe persistence adapters; PostgreSQL owns shared quota state and recipe data.
+
+```mermaid
+flowchart LR
+    Client["Client"]
+    subgraph Api["API boundary - RecipeSearch.Api"]
+        Http["Forwarded-header policy<br/>request and per-instance rate limits"]
+        Controller["RecipeController<br/>body and field validation"]
+        Composition["DI, configuration<br/>startup EF migrations"]
+        QuotaAdapter["PostgresAiAttemptQuota<br/>atomic reservation adapter"]
+        DataSource["NpgsqlDataSource<br/>pooled direct SQL"]
+        RecipeAdapter["EfRecipeRepository"]
+        DbContext["RecipeDbContext"]
+    end
+    subgraph App["Application boundary"]
+        Search["RecipeSearchService<br/>interpret, retrieve, rank"]
+        InterpretationPort["IQueryInterpretationService"]
+        RecipePort["IRecipeRepository"]
+        Ranking["RecipeRankingService"]
+    end
+    subgraph Infra["AI infrastructure boundary"]
+        AiInterpreter["AzureOpenAiQueryInterpretationService"]
+        Chat["AzureChatClient<br/>15-second total deadline<br/>zero SDK retries"]
+        QuotaPort["IAiAttemptQuota"]
+        Deterministic["DeterministicQueryInterpretationService"]
+    end
+    Database[("PostgreSQL<br/>AiAttemptQuotas + Recipes")]
+    Model["Azure OpenAI deployment"]
+
+    Client --> Http --> Controller --> Search
+    Search --> InterpretationPort
+    Composition -. "AI opt-in selects" .-> AiInterpreter
+    Composition -. "default selects" .-> Deterministic
+    InterpretationPort -. "implemented by" .-> AiInterpreter
+    InterpretationPort -. "implemented by" .-> Deterministic
+    AiInterpreter --> Chat
+    Chat --> QuotaPort
+    QuotaPort -. "implemented by" .-> QuotaAdapter
+    QuotaAdapter --> DataSource --> Database
+    Chat --> Model
+    Search --> RecipePort
+    RecipePort -. "implemented by" .-> RecipeAdapter
+    RecipeAdapter --> DbContext --> Database
+    Composition --> DbContext
+    Search --> Ranking
+    Search --> Controller
+```
+
+`IAiAttemptQuota` is declared in the Infrastructure AI boundary; `PostgresAiAttemptQuota` in API/Data implements it. This keeps the Azure client independent of Npgsql and the quota table. Dependency injection supplies the PostgreSQL adapter at runtime.
 
 ## Request flow
 
@@ -62,7 +114,7 @@ The solution is split into four source projects plus tests (`src/` and `tests/`)
 ### API (`RecipeSearch.Api`)
 
 - Controller, request and response contracts, and request validation including bounded input. Blank ingredients are dropped and the language defaults to `en`.
-- Dependency injection, Swagger, a per-client fixed-window rate limit, and a PostgreSQL-backed shared AI attempt quota.
+- Dependency injection selects the AI interpreter only when `AzureOpenAI:AllowAnonymousInterpretation` is true; otherwise it selects deterministic interpretation. Swagger, trusted forwarding, and a per-client fixed-window rate limit also belong here.
 - The EF Core `RecipeDbContext`, migrations, and `EfRecipeRepository`, which implements the Application's repository contract.
 
 ### Application (`RecipeSearch.Application`)
@@ -77,7 +129,7 @@ Plain models: `Recipe`, `RecipeSearchQuery`, `InterpretedQuery`, and `RankedReci
 
 ### Infrastructure (`RecipeSearch.Infrastructure`)
 
-The Azure OpenAI integration: `AzureChatClient` and `AzureOpenAiQueryInterpretationService`.
+The Azure OpenAI integration: `AzureChatClient`, `AzureOpenAiQueryInterpretationService`, and the `IAiAttemptQuota` port.
 
 ### Tests
 
@@ -86,7 +138,7 @@ The Azure OpenAI integration: `AzureChatClient` and `AzureOpenAiQueryInterpretat
 
 ## Query interpretation
 
-When explicitly enabled, `AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the chat deployment. Before sending, the client atomically reserves one of at most 100 UTC-day attempts across instances sharing the PostgreSQL store. It uses no automatic retries and has a 15-second total deadline. The client requests a JSON object at temperature 0.2 with at most 150 output tokens. Exhausted quota, store failure, model failure or timeout causes deterministic interpretation. See [usage controls](usage.md#public-api-controls) for limits and deployment assumptions.
+Azure OpenAI interpretation is the project's multilingual capability. `AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the configured chat deployment when `AzureOpenAI:AllowAnonymousInterpretation` is enabled. Before every model call, `AzureChatClient` reserves one attempt through `IAiAttemptQuota` (see [quota](#shared-postgresql-quota-and-concurrency)). It uses no automatic retries and one 15-second deadline covers both quota wait and model inference. The request asks for a JSON object at temperature 0.2 and at most 150 output tokens.
 
 The prompt asks the model to:
 
@@ -95,8 +147,47 @@ The prompt asks the model to:
 - put only dish type, flavor, cuisine, method, dietary preference, or meal context in `keywords`,
 - leave out filler words and generic cooking verbs.
 
-The response is mapped to an `InterpretedQuery` (ingredients, keywords, translated query, detected language). Ingredients are de-duplicated, and keywords exclude anything already listed as an ingredient. On any error, or a null result, the fallback described above is used.
+The response is mapped to an `InterpretedQuery` (ingredients, keywords, translated query, detected language). Ingredients are de-duplicated, and keywords exclude anything already listed as an ingredient. Quota exhaustion, quota-store failure, model failure, timeout, malformed response, or a null result logs as appropriate and uses deterministic interpretation. Caller cancellation propagates. Recipe retrieval still requires PostgreSQL; deterministic interpretation does not hide a recipe-database failure.
 
+## Shared PostgreSQL quota and concurrency
+
+`AiAttemptQuotas` is a single-row counter (`Id = 1`) shared by all instances using the same database. Migration `20261212121859_AddAiAttemptQuota` creates it at startup.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `Id` | `integer` primary key | Singleton key `1` |
+| `UtcDay` | `date` | Day the counter applies to |
+| `Attempts` | `integer` | Reservations committed that day |
+
+```mermaid
+sequenceDiagram
+    participant Chat as AzureChatClient
+    participant Store as PostgresAiAttemptQuota
+    participant DB as PostgreSQL
+    participant AI as Azure OpenAI
+    Chat->>Store: TryAcquireAsync
+    Store->>DB: BEGIN, insert row 1 if absent
+    Store->>DB: SELECT row 1 FOR UPDATE
+    Store->>DB: UPDATE day and attempts RETURNING Attempts
+    Store->>DB: COMMIT, lock released
+    Store-->>Chat: granted or exhausted
+    opt granted
+        Chat->>AI: Chat completion
+    end
+```
+
+- The `UPDATE` resets the count on a new UTC day, otherwise increments while `Attempts < limit`. `GREATEST` stops a backwards clock from reopening a past day.
+- A returned row means granted. No row means exhausted.
+- The UTC day is read with `statement_timestamp()` after the lock is held, so a waiter crossing midnight counts toward the new day.
+- The model is called only after commit. Failed, timed-out or cancelled calls keep their reservation, and there is no refund.
+
+**Concurrency:** `FOR UPDATE` serializes the short reservation transactions across threads, processes and instances sharing the database. Limit check and increment are one atomic statement, and a test with 125 concurrent reservations over two connection pools grants exactly 100. No in-process lock is used. Model calls are not serialized because the lock is released before inference.
+
+**Limits:**
+- The quota is an attempt limit, not a monetary cap, and does not cover other consumers of the Azure resource.
+- All instances must share the database and `AzureOpenAI:DailyAttemptLimit`.
+- A quota-store error skips the model call and falls back to deterministic interpretation.
+- The HTTP rate limiter is separate: in memory, per client IP, per instance. See [usage controls](usage.md#public-api-controls).
 ## Scoring rules
 
 `RecipeRankingService` scores every recipe it receives, drops scores of 0, sorts by score descending, and takes the top N. Ties keep the input order, which the repository sets by recipe ID.
@@ -131,7 +222,7 @@ flowchart LR
     GH["GitHub Actions (push to main)"] -->|publish and deploy| AS["Azure App Service"]
     U["Client or Swagger UI"] --> AS
     AS --> PG[("PostgreSQL")]
-    AS --> AO["Azure OpenAI deployment"]
+    AS -. "when AI opt-in is enabled" .-> AO["Azure OpenAI deployment"]
 ```
 
 - **Azure App Service** hosts the API. A push to `main` builds, publishes, and deploys it with the workflow in `.github/workflows/main_recipe-search-api.yml`.
@@ -145,6 +236,6 @@ Pull requests to `main` run a Release build and test through `.github/workflows/
 - Retrieval loads the full recipe set before ranking.
 - Ranking is rule-based; there is no semantic search.
 - Exclusions in a query are not enforced.
-- Multilingual AI interpretation requires an opt-in and falls back to simple deterministic interpretation when unavailable.
+- Azure OpenAI interpretation is opt-in for the unauthenticated runtime; deterministic interpretation is used when it is off or unavailable.
 
 Proposed next steps, not implemented: recipe embeddings with pgvector, semantic retrieval combined with rule-based filtering, and evaluating candidate filtering and indexing on a representative workload.
