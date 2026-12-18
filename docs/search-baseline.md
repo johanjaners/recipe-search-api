@@ -81,6 +81,8 @@ One run on 2026-12-07:
 
 - **Environment:** .NET 10.0.8, Windows 10.0.26300 x64, Intel i7-1185G7 (8 logical processors), Docker PostgreSQL 17.12 image `sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9`, no explicit container CPU or memory limit.
 - **Limits:** shared machine with uncontrolled load. Warm timings from one synthetic run, not a production latency claim. Cold-cache and model latency were not measured.
+
+
 | Case | Candidates full / filtered | Retrieval p50/p95 ms full | Retrieval p50/p95 ms filtered | Ranking p50/p95 ms full | Ranking p50/p95 ms filtered |
 | --- | --- | --- | --- | --- | --- |
 | exact | 2006 / 3 | 49.43 / 72.53 | 19.64 / 32.48 | 9.48 / 18.66 | 0.06 / 0.21 |
