@@ -111,6 +111,7 @@ One local run on 2026-12-06:
 - **Environment:** same as the 2026-12-07 run.
 - **Retrieval:** all 6 rows per query, as a sequential scan followed by a sort. The report emits the full plan for each new run.
 - **Limits:** warm numbers from a tiny corpus that vary with load. Cold-cache latency was not measured.
+
 | Case | Top IDs | Retrieval p50/p95 ms | Scoring p50/p95 ms | Combined p50/p95 ms |
 | --- | --- | --- | --- | --- |
 | exact | 001, 002, 003 | 2.510 / 3.437 | 0.049 / 0.087 | 2.605 / 3.493 |
