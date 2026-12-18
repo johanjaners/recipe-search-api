@@ -4,30 +4,26 @@ An AI-powered multilingual recipe-search API that interprets natural-language fo
 
 ## How it works
 
-Azure OpenAI is the core multilingual query interpreter: it translates and normalizes free-text requests into English ingredients and recipe keywords. The Application service orchestrates interpretation, EF Core retrieves recipes from PostgreSQL, and a deterministic C# ranker returns explainable top results. Because the public API is unauthenticated, anonymous model calls are disabled by default and require an explicit safety opt-in plus a shared daily attempt quota. This safety switch controls anonymous runtime access; Azure OpenAI remains the project's defining AI feature. See [architecture and quota behavior](docs/architecture.md#shared-postgresql-quota-and-concurrency) and [usage controls](docs/usage.md#public-api-controls).
+Azure OpenAI translates and normalizes free-text requests into English ingredients and recipe keywords. EF Core loads recipes from PostgreSQL, and a deterministic C# ranker scores them and returns the top results. Anonymous model calls are off by default and need an explicit opt-in plus a shared daily attempt quota; see [usage controls](docs/usage.md#public-api-controls) and the [quota architecture](docs/architecture.md#shared-postgresql-quota-and-concurrency).
 
 ```mermaid
 flowchart LR
-    C["Client"] --> A["ASP.NET Core API<br/>bounded requests"]
-    A --> S["Application<br/>search orchestration"]
-    S --> G{"Anonymous AI enabled?"}
-    G -->|Yes| Q["Postgres quota adapter<br/>reserve one daily attempt"]
-    Q -->|Granted| O["Azure OpenAI<br/>multilingual interpretation"]
-    O --> T["Interpreted query terms"]
-    G -->|No| D["Deterministic interpretation"]
-    Q -->|Exhausted or unavailable| D
-    O -->|Failure or timeout| D
+    C["Client"] --> A["ASP.NET Core API"]
+    A --> I{"AI enabled and quota granted?"}
+    I -->|Yes| O["Azure OpenAI interpretation"]
+    I -->|"No, exhausted or failed"| D["Deterministic interpretation"]
+    O --> T["Interpreted terms"]
     D --> T
-    T --> R["Deterministic C# ranker"]
-    Q -->|Atomic reservation| P[("PostgreSQL<br/>shared quota + recipes")]
-    P -->|Recipe rows via EF Core| R
+    A --> P[("PostgreSQL via EF Core: recipes")]
+    T --> R["C# ranker: score and sort"]
+    P --> R
     R --> C
 ```
 
 ## Try it
 
 - **Demo:** [Swagger UI](https://recipe-search-api-a8cwexa9fag3fyg2.westeurope-01.azurewebsites.net/swagger)
-- **Run locally:** PostgreSQL runs the API; configure Azure OpenAI to exercise its core multilingual interpretation path. Anonymous model calls remain off until explicitly enabled. Run `dotnet run --project src/RecipeSearch.Api` and open `http://localhost:5064/swagger`. See [setup and configuration](docs/usage.md#configure).
+- **Run locally:** needs PostgreSQL; Azure OpenAI is optional and anonymous model calls stay off until enabled. Run `dotnet run --project src/RecipeSearch.Api` and open `http://localhost:5064/swagger`. See [setup and configuration](docs/usage.md#configure).
 
 ## Search path comparison
 
@@ -37,7 +33,7 @@ On a synthetic corpus of 2,006 recipes, filtering cut candidates from 2,006 to 2
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): AI capability, layer boundaries, shared quota transaction/concurrency, scoring rules, request flow, and deployment dependencies.
+- [Architecture](docs/architecture.md): layers, query interpretation, shared quota transaction and concurrency, scoring rules, request flow, and deployment dependencies.
 - [Usage](docs/usage.md): setup, configuration, tests, and request examples.
 - [Search benchmark](docs/search-baseline.md): method, results, and reproduction steps.
 

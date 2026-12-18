@@ -1,6 +1,6 @@
 # Architecture
 
-Recipe Search is an AI-powered multilingual recipe-search API and portfolio project. Azure OpenAI interprets free-text input as normalized recipe ingredients and keywords; PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker produces explainable results. The public, unauthenticated runtime keeps model calls disabled by default and requires an explicit safety opt-in. This is a usage-safety setting; Azure OpenAI remains the project's defining AI feature. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
+Recipe Search is a multilingual recipe-search API and portfolio project. Azure OpenAI can interpret free-text input as normalized recipe ingredients and keywords; PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker produces explainable results. Model calls are off by default for the unauthenticated runtime. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
 
 ## Design decision
 
@@ -8,7 +8,7 @@ Recipe Search is an AI-powered multilingual recipe-search API and portfolio proj
 
 **Design:** three separate steps, each behind its own abstraction in the Application layer.
 
-1. **Interpretation** (`IQueryInterpretationService`) uses Azure OpenAI to translate and normalize input into English ingredients and keywords. The anonymous API's explicit opt-in selects this AI path; the deterministic interpreter supplies the safe default and fallback.
+1. **Interpretation** (`IQueryInterpretationService`) uses Azure OpenAI to translate and normalize input into English ingredients and keywords. The anonymous API's explicit opt-in selects this AI path; the deterministic interpreter is the default and fallback.
 2. **Retrieval** (`IRecipeRepository`) returns recipes from PostgreSQL.
 3. **Ranking** (`IRecipeRankingService`) scores recipes with fixed rules in C#.
 
@@ -70,85 +70,42 @@ flowchart LR
 
 `IAiAttemptQuota` is declared in the Infrastructure AI boundary; `PostgresAiAttemptQuota` in API/Data implements it. This keeps the Azure client independent of Npgsql and the quota table. Dependency injection supplies the PostgreSQL adapter at runtime.
 
-## Request and AI quota flow
+## Request flow
 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant Edge as API middleware/controller
-    participant S as Application RecipeSearchService
+    participant A as API (RecipeController)
+    participant S as RecipeSearchService
     participant I as Query interpretation
-    participant Chat as Infrastructure AzureChatClient
-    participant Port as IAiAttemptQuota
-    participant Store as API/Data PostgresAiAttemptQuota
-    participant DB as Shared PostgreSQL
-    participant Model as Azure OpenAI
-    participant R as EF recipe repository
-    participant Rank as Deterministic C# ranker
+    participant O as Azure OpenAI
+    participant R as EfRecipeRepository
+    participant P as PostgreSQL
+    participant K as RecipeRankingService
 
-    C->>Edge: POST /api/Recipe/search
-    Edge->>Edge: Trust configured proxies, apply 5/min per-instance IP limit
-    Edge->>Edge: Enforce 16 KiB body and field limits
-    Edge->>S: SearchAsync(validated query)
+    C->>A: POST /api/Recipe/search
+    A->>A: Validate and normalize request
+    A->>S: SearchAsync(query)
     S->>I: InterpretAsync(query)
-    alt Anonymous AI opt-in is off
-        I->>I: Deterministically split input terms
-    else AI opt-in is on
-        I->>Chat: GetCompletionAsync(prompt, cancellation)
-        Note over Chat,Store: One 15-second deadline covers quota wait and inference
-        Chat->>Port: TryAcquireAsync(deadline token)
-        Port->>Store: TryAcquireAsync via DI-bound adapter
-        Store->>DB: BEGIN
-        Store->>DB: INSERT logical row id=1 if absent (attempts=0)
-        Store->>DB: SELECT row id=1 FOR UPDATE
-        Store->>DB: Conditional UPDATE: UTC day + attempt count, RETURNING
-        Note over Store,DB: statement_timestamp() is sampled after the row lock
-        alt RETURNING row received - reservation granted
-            Store->>DB: COMMIT reservation
-            Store-->>Port: true
-            Port-->>Chat: grant
-            Chat->>Model: One chat completion; max 150 output tokens
-            Note over Chat,Model: SDK retries disabled; database transaction is already closed
-            alt Model completion succeeds
-                Model-->>Chat: JSON query interpretation
-                Chat-->>I: Completion text
-                I->>I: Deserialize and normalize terms
-                alt Valid result, including empty term lists
-                    Note over I: Continue with normalized result
-                else Malformed response, processing error, or null result
-                    I->>I: Log and deterministically interpret
-                end
-            else Model failure or internal timeout
-                Model-->>Chat: Error or deadline timeout
-                Chat-->>I: Exception
-                I->>I: Log and deterministically interpret
-            end
-        else No RETURNING row - daily quota exhausted
-            Store->>DB: COMMIT without increment
-            Store-->>Port: false
-            Port-->>Chat: deny
-            Chat-->>I: Quota-exhausted signal
-            I->>I: Log and deterministically interpret
-        else Quota-store failure or internal timeout
-            Store-->>Port: Exception
-            Port-->>Chat: Exception
-            Chat-->>I: Exception
-            I->>I: Log and deterministically interpret
-        end
+    alt AI enabled and quota available
+        I->>P: Reserve one daily attempt
+        I->>O: Chat completion (JSON)
+        O-->>I: ingredients, keywords, translation
+    else AI disabled or unavailable
+        I->>I: Deterministic interpretation
     end
-    Note over I,Chat: Store/model errors log and fall back; caller cancellation propagates
     I-->>S: InterpretedQuery
     S->>R: GetAllAsync()
-    R->>DB: SELECT recipes through EF Core
-    DB-->>R: Recipes ordered by ID
+    R->>P: Select all recipes (EF Core)
+    P-->>R: Recipes
     R-->>S: Recipes
-    S->>Rank: Rank(recipes, interpreted query, top)
-    Rank-->>S: Top N ranked results
-    S-->>Edge: Query and results
-    Edge-->>C: 200 with normalized terms and results
+    S->>K: Rank(recipes, query, top)
+    K-->>S: Top N results with scores
+    S-->>A: Query and results
+    A-->>C: 200 with normalized terms and results
 ```
 
-At startup the API applies pending EF Core migrations before serving requests. The quota migration creates `AiAttemptQuotas` before the API accepts traffic.
+At startup the API applies pending EF Core migrations before serving requests.
 
 ## Layers
 
@@ -181,7 +138,7 @@ The Azure OpenAI integration: `AzureChatClient`, `AzureOpenAiQueryInterpretation
 
 ## Query interpretation
 
-Azure OpenAI query interpretation is the project's core AI capability. `AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the configured chat deployment. The explicit `AzureOpenAI:AllowAnonymousInterpretation` switch protects the unauthenticated API by keeping that path off by default; it does not change the architecture's purpose. Before every model call, `AzureChatClient` reserves one of at most 100 attempts per UTC day through `IAiAttemptQuota`. It uses no automatic retries and one 15-second deadline covers both quota wait and model inference. The request asks for a JSON object at temperature 0.2 and at most 150 output tokens.
+Azure OpenAI interpretation is the project's multilingual capability. `AzureOpenAiQueryInterpretationService` sends the request's ingredients, query text, and language to the configured chat deployment when `AzureOpenAI:AllowAnonymousInterpretation` is enabled. Before every model call, `AzureChatClient` reserves one attempt through `IAiAttemptQuota` (see [quota](#shared-postgresql-quota-and-concurrency)). It uses no automatic retries and one 15-second deadline covers both quota wait and model inference. The request asks for a JSON object at temperature 0.2 and at most 150 output tokens.
 
 The prompt asks the model to:
 
@@ -202,7 +159,21 @@ The response is mapped to an `InterpretedQuery` (ingredients, keywords, translat
 | `UtcDay` | `date` | UTC day to which the current counter applies. |
 | `Attempts` | `integer` | Number of committed reservations for that UTC day. |
 
-`20261212121859_AddAiAttemptQuota` creates this table. At API startup, `Database.MigrateAsync()` applies pending migrations before the application starts serving requests.
+`20261212121859_AddAiAttemptQuota` creates this table; startup migration applies it before the API serves requests.
+
+```mermaid
+sequenceDiagram
+    participant Chat as AzureChatClient
+    participant Store as PostgresAiAttemptQuota
+    participant DB as PostgreSQL
+    Chat->>Store: TryAcquireAsync
+    Store->>DB: BEGIN; insert row if absent
+    Store->>DB: SELECT row FOR UPDATE
+    Store->>DB: Conditional UPDATE ... RETURNING
+    Store->>DB: COMMIT
+    Store-->>Chat: granted or exhausted
+    Chat->>Chat: Call Azure OpenAI only if granted
+```
 
 For each prospective Azure OpenAI call, `PostgresAiAttemptQuota.TryAcquireAsync` opens a database transaction and:
 
@@ -212,7 +183,7 @@ For each prospective Azure OpenAI call, `PostgresAiAttemptQuota.TryAcquireAsync`
 4. Uses `UPDATE ... RETURNING Attempts` as the grant decision. A returned row means reserved; no returned row means exhausted. It commits either result and releases the lock before returning to `AzureChatClient`.
 5. Only after a successful reservation commit does `AzureChatClient` send one completion request. If the reservation fails, it sends no model request.
 
-**Concurrency guarantee.** The PostgreSQL primary key identifies the shared row, and `SELECT ... FOR UPDATE` serializes the short reservation transactions across request threads, processes, and instances that share this database. The conditional update and returned row make limit-check plus increment one atomic decision; 125 simultaneous test reservations across two independent connection pools granted exactly 100. No process-local mutex is relied on for the aggregate quota. The transaction ends before network inference, so it does not serialize model calls; calls that each received a reservation may execute concurrently.
+**Concurrency guarantee.** The PostgreSQL primary key identifies the shared row, and `SELECT ... FOR UPDATE` serializes the short reservation transactions across request threads, processes, and instances that share this database. The conditional update and returned row make limit-check plus increment one atomic decision; a test that starts 125 concurrent reservations across two independent connection pools grants exactly 100. No process-local mutex is relied on for the aggregate quota. The transaction ends before network inference, so it does not serialize model calls; calls that each received a reservation may execute concurrently.
 
 The quota is global to that database, not per user or Azure resource. Every instance must share the same database and `AzureOpenAI:DailyAttemptLimit`; mismatched settings can violate a lower intended limit. A committed reservation remains spent if inference subsequently fails, times out, or the caller cancels. Cancellation during reservation prevents a late grant from starting inference. If cancellation races with the database commit, the caller may not learn whether PostgreSQL committed; the application sends no compensating decrement. A reservation's day is selected when its update runs after lock acquisition, so a waiter crossing midnight is charged to the new UTC day. A quota-store exception prevents the model call and triggers deterministic interpretation. These are attempt controls, not a monetary cap; other deployments and Azure resource consumers are outside this counter. The separate HTTP request limiter remains in memory and applies per client IP per instance. See [usage controls](usage.md#public-api-controls) for configuration and limits.
 
@@ -264,6 +235,6 @@ Pull requests to `main` run a Release build and test through `.github/workflows/
 - Retrieval loads the full recipe set before ranking.
 - Ranking is rule-based; there is no semantic search.
 - Exclusions in a query are not enforced.
-- Azure OpenAI is the core multilingual interpretation capability; the unauthenticated runtime requires an explicit opt-in and uses deterministic interpretation when the guard is off or AI is unavailable.
+- Azure OpenAI interpretation is opt-in for the unauthenticated runtime; deterministic interpretation is used when it is off or unavailable.
 
 Proposed next steps, not implemented: recipe embeddings with pgvector, semantic retrieval combined with rule-based filtering, and evaluating candidate filtering and indexing on a representative workload.
