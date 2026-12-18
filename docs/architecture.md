@@ -151,42 +151,43 @@ The response is mapped to an `InterpretedQuery` (ingredients, keywords, translat
 
 ## Shared PostgreSQL quota and concurrency
 
-`AiAttemptQuotas` is a one-row logical counter shared by every updated application instance using the same PostgreSQL database:
+`AiAttemptQuotas` is a single-row counter (`Id = 1`) shared by all instances using the same database. Migration `20261212121859_AddAiAttemptQuota` creates it at startup.
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `Id` | `integer` primary key | The adapter uses the singleton key `1`. |
-| `UtcDay` | `date` | UTC day to which the current counter applies. |
-| `Attempts` | `integer` | Number of committed reservations for that UTC day. |
-
-`20261212121859_AddAiAttemptQuota` creates this table; startup migration applies it before the API serves requests.
+| `Id` | `integer` primary key | Singleton key `1` |
+| `UtcDay` | `date` | Day the counter applies to |
+| `Attempts` | `integer` | Reservations committed that day |
 
 ```mermaid
 sequenceDiagram
     participant Chat as AzureChatClient
     participant Store as PostgresAiAttemptQuota
     participant DB as PostgreSQL
+    participant AI as Azure OpenAI
     Chat->>Store: TryAcquireAsync
-    Store->>DB: BEGIN; insert row if absent
-    Store->>DB: SELECT row FOR UPDATE
-    Store->>DB: Conditional UPDATE ... RETURNING
-    Store->>DB: COMMIT
+    Store->>DB: BEGIN, insert row 1 if absent
+    Store->>DB: SELECT row 1 FOR UPDATE
+    Store->>DB: UPDATE day and attempts RETURNING Attempts
+    Store->>DB: COMMIT, lock released
     Store-->>Chat: granted or exhausted
-    Chat->>Chat: Call Azure OpenAI only if granted
+    opt granted
+        Chat->>AI: Chat completion
+    end
 ```
 
-For each prospective Azure OpenAI call, `PostgresAiAttemptQuota.TryAcquireAsync` opens a database transaction and:
+- The `UPDATE` resets the count on a new UTC day, otherwise increments while `Attempts < limit`. `GREATEST` stops a backwards clock from reopening a past day.
+- A returned row means granted. No row means exhausted.
+- The UTC day is read with `statement_timestamp()` after the lock is held, so a waiter crossing midnight counts toward the new day.
+- The model is called only after commit. Failed, timed-out or cancelled calls keep their reservation, and there is no refund.
 
-1. Inserts logical row `Id = 1` with today's UTC date and zero attempts if it does not exist (`ON CONFLICT DO NOTHING`).
-2. Selects that row `FOR UPDATE`, acquiring PostgreSQL's row-level lock. Concurrent reservations, including those from other API processes, wait on the same row.
-3. In a separate statement after acquiring the lock, reads `statement_timestamp()` as the current UTC date. It conditionally updates the row: move the day forward and reset attempts to one for a newer UTC day; otherwise increment by one only while `Attempts < @limit`. `GREATEST` prevents a backwards-moving clock from reopening an earlier daily window.
-4. Uses `UPDATE ... RETURNING Attempts` as the grant decision. A returned row means reserved; no returned row means exhausted. It commits either result and releases the lock before returning to `AzureChatClient`.
-5. Only after a successful reservation commit does `AzureChatClient` send one completion request. If the reservation fails, it sends no model request.
+**Concurrency:** `FOR UPDATE` serializes the short reservation transactions across threads, processes and instances sharing the database. Limit check and increment are one atomic statement, and a test with 125 concurrent reservations over two connection pools grants exactly 100. No in-process lock is used. Model calls are not serialized because the lock is released before inference.
 
-**Concurrency guarantee.** The PostgreSQL primary key identifies the shared row, and `SELECT ... FOR UPDATE` serializes the short reservation transactions across request threads, processes, and instances that share this database. The conditional update and returned row make limit-check plus increment one atomic decision; a test that starts 125 concurrent reservations across two independent connection pools grants exactly 100. No process-local mutex is relied on for the aggregate quota. The transaction ends before network inference, so it does not serialize model calls; calls that each received a reservation may execute concurrently.
-
-The quota is global to that database, not per user or Azure resource. Every instance must share the same database and `AzureOpenAI:DailyAttemptLimit`; mismatched settings can violate a lower intended limit. A committed reservation remains spent if inference subsequently fails, times out, or the caller cancels. Cancellation during reservation prevents a late grant from starting inference. If cancellation races with the database commit, the caller may not learn whether PostgreSQL committed; the application sends no compensating decrement. A reservation's day is selected when its update runs after lock acquisition, so a waiter crossing midnight is charged to the new UTC day. A quota-store exception prevents the model call and triggers deterministic interpretation. These are attempt controls, not a monetary cap; other deployments and Azure resource consumers are outside this counter. The separate HTTP request limiter remains in memory and applies per client IP per instance. See [usage controls](usage.md#public-api-controls) for configuration and limits.
-
+**Limits:**
+- The quota is an attempt limit, not a monetary cap, and does not cover other consumers of the Azure resource.
+- All instances must share the database and `AzureOpenAI:DailyAttemptLimit`.
+- A quota-store error skips the model call and falls back to deterministic interpretation.
+- The HTTP rate limiter is separate: in memory, per client IP, per instance. See [usage controls](usage.md#public-api-controls).
 ## Scoring rules
 
 `RecipeRankingService` scores every recipe it receives, drops scores of 0, sorts by score descending, and takes the top N. Ties keep the input order, which the repository sets by recipe ID.
