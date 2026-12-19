@@ -18,6 +18,20 @@ public class SearchBaselineTests
     }
 
     [Fact]
+    public void TwelveLabeledCasesCoverEachCategoryWithKnownRecipes()
+    {
+        Assert.Equal(12, BaselineFixture.Cases.Count);
+        Assert.Equal(["exact", "swedish", "synonym"],
+            BaselineFixture.Cases.Select(item => item.Category).Distinct().Order());
+        var recipeIds = BaselineFixture.Recipes.Select(recipe => recipe.Id).ToHashSet();
+        Assert.All(BaselineFixture.Cases, item =>
+        {
+            Assert.NotEmpty(item.RelevantIds);
+            Assert.All(item.RelevantIds, id => Assert.Contains(id, recipeIds));
+        });
+    }
+
+    [Fact]
     public void HardExclusionCaseExposesUnsupportedConstraint()
     {
         var item = Assert.Single(BaselineFixture.Cases, item => item.Label == "hard-exclusion");

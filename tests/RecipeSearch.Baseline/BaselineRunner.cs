@@ -85,12 +85,15 @@ internal static class BaselineRunner
                 .Where(result => result.Recipe.Ingredients.Any(ingredient =>
                     ingredient.Contains(item.ExcludedIngredient, StringComparison.OrdinalIgnoreCase)))
                 .Select(result => result.Recipe.Id).ToArray();
+            var missedIds = item.RelevantIds.Where(id => !ids.Contains(id)).ToArray();
             reports.Add(new
             {
-                item.Label, item.Input, inputCharacters = item.Input.Length, interpretedQuery = item.Query, item.RelevantIds,
+                item.Label, item.Category, item.Input, inputCharacters = item.Input.Length, interpretedQuery = item.Query, item.RelevantIds,
                 topResults = full.Results.Select(result => new { result.Recipe.Id, result.Score }),
+                missedIds,
+                nonRelevantTopIds = ids.Where(id => !item.RelevantIds.Contains(id)).ToArray(),
                 item.ExcludedIngredient, excludedIds,
-                recallAt10 = (double)item.RelevantIds.Count(ids.Contains) / item.RelevantIds.Length,
+                recallAt5 = (double)(item.RelevantIds.Length - missedIds.Length) / item.RelevantIds.Length,
                 exclusionSatisfied = item.ExcludedIngredient is null ? (bool?)null : excludedIds.Length == 0,
                 full = full.Report(), filtered = filtered.Report(),
                 fullPlan = await ExplainAsync(db.Recipes.AsNoTracking().OrderBy(recipe => recipe.Id)),
@@ -128,6 +131,7 @@ internal static class BaselineRunner
             warmupsPerQuery = warmups,
             samplesPerQuery = samples,
             modelLatency = "not measured; fixed preinterpreted queries",
+            queryCount = BaselineFixture.Cases.Count,
             cases = reports,
             edgeCasesVerified = edgeCases
         }, new JsonSerializerOptions { WriteIndented = true }));
