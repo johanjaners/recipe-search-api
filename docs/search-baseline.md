@@ -4,6 +4,7 @@ This report compares full-corpus retrieval with PostgreSQL candidate filtering, 
 
 - **Result:** filtering reduced transferred rows but did not consistently improve combined latency, so production search keeps the full-corpus path.
 - **Setup:** twelve labeled queries over sixteen synthetic recipes plus 2,000 synthetic distractors in a disposable PostgreSQL container. The RS-01 and RS-02 runs below used the original four queries and six recipes; the RS-03A section extends them.
+- **RS-03A:** on this synthetic fixture, 14 of 17 relevant IDs appeared in the top five; all three synonym queries missed.
 - **Checks:** ordered IDs and scores, candidate counts, query plans, and warm retrieval and ranking latency.
 
 The benchmark-only candidate query:
@@ -75,7 +76,7 @@ Extra synthetic cases cover parsed and raw ingredients, name and partial-token m
 - **Combined latency:** both stages per sample.
 - **Timing:** uses preinterpreted queries and starts after connection setup and seeding.
 - **Percentiles:** p50 is the latency at or under which at least half the samples finish, and p95 the same for 95%. With 100 samples sorted fastest to slowest, nearest-rank takes the 50th and 95th values. Both are in milliseconds.
-## Recorded experimental comparison
+## RS-02 recorded experimental comparison
 
 One run on 2026-12-07:
 
@@ -104,7 +105,7 @@ One run on 2026-12-07:
 - The filtered plan evaluated the substring and JSON array checks and removed 2,003, 2,004, 2,003, and 2,003 rows respectively.
 - `EXPLAIN ANALYZE` execution times were 14.92, 49.46, 32.98, and 14.16 ms filtered, versus 1.15, 1.98, 1.21, and 0.77 ms for the full scans.
 - Fewer transferred rows did not consistently lower retrieval or combined latency. This small synthetic run does not justify an index or schema change. Evaluate a representative workload and the JSON/substring access pattern first.
-## Historical full-corpus baseline
+## RS-01 historical full-corpus baseline
 
 One local run on 2026-12-06:
 
@@ -124,7 +125,7 @@ All relevant fixture IDs appeared in the top 10, but the exclusion case also ret
 
 Purpose: a lexical reference for the planned semantic retrieval work (Azure OpenAI embeddings, pgvector, hybrid keyword and vector retrieval, then evaluation). No embeddings, hybrid retrieval, or deployment change is part of this slice.
 
-**Fixture.** One fixed synthetic fixture: recipes 001-016 (`BaselineFixture.cs`) plus 2,000 identical "Vegetable dish" distractors, 2,016 rows. Recipes 007-016 mix Swedish and English names and ingredients. Queries are fixed, preinterpreted `InterpretedQuery` values, so interpretation is deterministic and no model is called. Relevant IDs were written from fixture content and query intent before any run. They are not copied from ranker output.
+**Fixture.** One fixed synthetic fixture: recipes 001-016 ([BaselineFixture.cs](../tests/RecipeSearch.Baseline/BaselineFixture.cs)) plus 2,000 identical "Vegetable dish" distractors added by [BaselineRunner.cs](../tests/RecipeSearch.Baseline/BaselineRunner.cs), 2,016 rows. Recipes 007-016 mix Swedish and English names and ingredients. Queries are fixed, preinterpreted `InterpretedQuery` values, so interpretation is deterministic and no model is called. Relevant IDs were written from fixture content and query intent before any run. They are not copied from ranker output.
 
 **Run.** 2026-12-19, same environment as the earlier runs: .NET 10.0.8, Windows 10.0.26300 x64, 8 logical processors, Docker PostgreSQL 17.12 (same image digest, no container limits), shared machine with uncontrolled load. Each case had 10 untimed warmups and 100 samples, warm only. Retrieval and ranking were timed as separate stages and summed per sample (combined). Interpretation and model latency were not measured. The top-N is 5.
 
