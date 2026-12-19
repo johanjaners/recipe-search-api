@@ -3,7 +3,7 @@
 This report compares full-corpus retrieval with PostgreSQL candidate filtering, using the same C# ranker.
 
 - **Result:** filtering reduced transferred rows but did not consistently improve combined latency, so production search keeps the full-corpus path.
-- **Setup:** four labeled queries over six synthetic recipes plus 2,000 synthetic distractors in a disposable PostgreSQL container.
+- **Setup:** twelve labeled queries over sixteen synthetic recipes plus 2,000 synthetic distractors in a disposable PostgreSQL container. The RS-01 and RS-02 runs below used the original four queries and six recipes; the RS-03A section extends them.
 - **Checks:** ordered IDs and scores, candidate counts, query plans, and warm retrieval and ranking latency.
 
 The benchmark-only candidate query:
@@ -64,9 +64,9 @@ The harness fails if:
 Extra synthetic cases cover parsed and raw ingredients, name and partial-token matches, literal wildcards and escapes, case, Unicode, whitespace, and fallback. It uses a connection-local temporary table matching the recipe schema and does not alter the persistent schema.
 ## Method and metrics
 
-- **Fixture cases:** exact, partial, pretranslated Swedish (fixed English interpretation), and hard exclusion.
-- **JSON report:** input length, interpreted queries, relevant IDs, top IDs and scores, candidate counts, recall@10, exclusion violations, and the `EXPLAIN (ANALYZE, BUFFERS)` plan of both repository queries.
-- **Recall@10:** the fraction of labeled relevant IDs in the top 10.
+- **Fixture cases:** twelve, listed in the RS-03A section. The first four (exact, partial, pretranslated Swedish, hard exclusion) are the RS-01 cases.
+- **JSON report:** input length, category, interpreted queries, relevant IDs, top IDs and scores, missed IDs, non-relevant top IDs, candidate counts, recall@5, exclusion violations, and the `EXPLAIN (ANALYZE, BUFFERS)` plan of both repository queries.
+- **Recall@5:** the fraction of labeled relevant IDs in the top 5. RS-01 and RS-02 reported recall@10 over the same four cases; none of them had more than three results, so the two measures are equal there.
 ### Latency benchmark
 
 - **Sampling:** per path and case, 10 untimed warmups and 100 sequential samples on one open connection, with alternating execution order.
@@ -120,10 +120,58 @@ One local run on 2026-12-06:
 | hard exclusion | 001, 002, 003 | 2.725 / 3.430 | 0.047 / 0.077 | 2.771 / 3.484 |
 
 All relevant fixture IDs appeared in the top 10, but the exclusion case also returned recipe 003, which contains peanuts. This is a known limitation, not evidence that hard exclusions work.
+## RS-03A twelve-query retrieval baseline
+
+Purpose: a lexical reference for the planned semantic retrieval work (Azure OpenAI embeddings, pgvector, hybrid keyword and vector retrieval, then evaluation). No embeddings, hybrid retrieval, or deployment change is part of this slice.
+
+**Fixture.** One fixed synthetic fixture: recipes 001-016 (`BaselineFixture.cs`) plus 2,000 identical "Vegetable dish" distractors, 2,016 rows. Recipes 007-016 mix Swedish and English names and ingredients. Queries are fixed, preinterpreted `InterpretedQuery` values, so interpretation is deterministic and no model is called. Relevant IDs were written from fixture content and query intent before any run. They are not copied from ranker output.
+
+**Run.** 2026-12-19, same environment as the earlier runs: .NET 10.0.8, Windows 10.0.26300 x64, 8 logical processors, Docker PostgreSQL 17.12 (same image digest, no container limits), shared machine with uncontrolled load. Each case had 10 untimed warmups and 100 samples, warm only. Retrieval and ranking were timed as separate stages and summed per sample (combined). Interpretation and model latency were not measured. The top-N is 5.
+
+| Query | Category | Intent: relevant | Actual top 5 (ID:score) | Missed | Other results |
+| --- | --- | --- | --- | --- | --- |
+| exact: `fish` | exact | 001, 002 | 001:8, 002:8, 003:4 | none | 003 |
+| partial: `coconut milk` | exact | 001, 006 | 001:6, 006:4 | none | none |
+| translated: `fisk curry` (as `fish` + `curry`) | Swedish | 001, 003 | 001:11, 002:8, 003:7 | none | 002 |
+| hard exclusion: `fish without peanuts` | exact | 001, 002 | 001:8, 002:8, 003:4 | none | 003 (contains peanuts) |
+| `recept med lax och dill` (as `salmon`, `dill`) | Swedish | 010, 011 | 010:8, 011:8 | none | none |
+| `pannkakor` (keyword) | Swedish | 008 | 008:3 | none | none |
+| `köttbullar med grädde` (as `cream`, keyword `köttbullar`) | Swedish | 007 | 011:6, 007:3 | none | 011 |
+| `ground beef` | synonym | 007 (`köttfärs`) | 012:1 | 007 | 012 |
+| `mushroom soup` (as `mushroom`, keyword `soup`) | synonym | 015 (`Svampsoppa`) | 013:8, 005:3 | 015 | 013, 005 |
+| `garbanzo beans` | synonym | 016 (`chickpeas`) | none | 016 | none |
+| `lingonberries` | exact | 014 | 014:6 | none | none |
+| `parmesan` | exact | 013 | 013:6 | none | none |
+
+Relevance: 9 of 12 queries had every relevant ID in the top 5 (recall@5 1.0). The three synonym queries `ground beef`, `mushroom soup`, and `garbanzo beans` missed their only relevant recipe (recall@5 0.0). Overall, 14 of 17 labeled relevant IDs were found in the top 5. The hard-exclusion query still returned 003, which contains peanuts. The Swedish queries succeeded only because the fixed interpretation supplied English terms or the Swedish word itself; `lax` (010) was found only through `dill`.
+
+Latency (ms, p50 / p95, full-corpus path over 2,016 rows, warm):
+
+| Query | Retrieval | Ranking | Combined |
+| --- | --- | --- | --- |
+| exact | 22.86 / 43.02 | 4.10 / 7.52 | 27.04 / 50.67 |
+| partial | 8.96 / 18.47 | 1.55 / 5.05 | 10.85 / 21.33 |
+| translated | 8.13 / 14.40 | 0.94 / 3.36 | 9.77 / 15.95 |
+| hard exclusion | 8.39 / 14.84 | 0.83 / 4.05 | 9.73 / 15.97 |
+| sv-salmon-dill | 8.40 / 12.72 | 2.03 / 7.57 | 11.57 / 17.86 |
+| sv-pancakes | 9.08 / 15.63 | 0.37 / 0.51 | 9.49 / 16.06 |
+| sv-meatballs-cream | 11.21 / 22.08 | 2.55 / 8.79 | 15.02 / 24.74 |
+| synonym-minced-meat | 9.14 / 15.54 | 1.54 / 5.76 | 11.59 / 20.22 |
+| synonym-mushroom-soup | 17.14 / 54.94 | 2.43 / 9.92 | 19.69 / 57.48 |
+| synonym-garbanzo | 18.72 / 33.53 | 3.16 / 11.38 | 23.27 / 38.39 |
+| exact-lingonberries | 12.43 / 20.66 | 1.97 / 8.70 | 15.53 / 22.59 |
+| exact-parmesan | 12.23 / 28.08 | 1.77 / 7.00 | 14.82 / 30.39 |
+
+- The benchmark-only candidate-filter path was also run. It returned identical ordered IDs and scores in all 12 cases, and the 14 edge-case checks passed. Its latencies are in the JSON report and are not repeated here, because RS-02 already concluded that filtering does not justify a change.
+- Variation within a run is large (for example p95 is 2-4 times p50), so differences of a few milliseconds between queries are not meaningful. Timings come from one run on a shared machine and are not a production latency claim.
+- The twelve queries are a small hand-labeled set. Use them to compare retrieval strategies on the same fixture, not to estimate production relevance.
+
+Rerun with the steps in [Reproduce](#reproduce). To save the full JSON report, redirect the output of the `dotnet run` step. The earlier RS-01 and RS-02 sections remain as the historical record.
+
 ## Compare a later retrieval change
 
 - Capture a fresh baseline and candidate-filtered run on the same machine, PostgreSQL version, corpus, interpreted queries, warmups, sample count, and load.
-- Compare ordered top IDs, recall@10, and exclusion violations first.
+- Compare ordered top IDs, recall@5, and exclusion violations first.
 - Then compare candidate counts, query plans, and separate retrieval, scoring, and combined p50/p95.
 - Record both environments and actual plans. Do not treat the historical timings as a target.
 - Keep fixtures and measurement boundaries fixed, and report any change in relevance or exclusion behavior. Fewer candidates alone do not prove correctness.
