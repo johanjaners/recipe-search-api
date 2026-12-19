@@ -171,7 +171,7 @@ Rerun with the steps in [Reproduce](#reproduce). To save the full JSON report, r
 ## Compare a later retrieval change
 
 - Capture a fresh baseline and candidate-filtered run on the same machine, PostgreSQL version, corpus, interpreted queries, warmups, sample count, and load.
-- Compare ordered top IDs, recall@10, and exclusion violations first.
+- Compare ordered top IDs, recall@5, and exclusion violations first.
 - Then compare candidate counts, query plans, and separate retrieval, scoring, and combined p50/p95.
 - Record both environments and actual plans. Do not treat the historical timings as a target.
 - Keep fixtures and measurement boundaries fixed, and report any change in relevance or exclusion behavior. Fewer candidates alone do not prove correctness.
