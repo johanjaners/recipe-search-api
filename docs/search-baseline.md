@@ -76,7 +76,24 @@ Extra synthetic cases cover parsed and raw ingredients, name and partial-token m
 - **Combined latency:** both stages per sample.
 - **Timing:** uses preinterpreted queries and starts after connection setup and seeding.
 - **Percentiles:** p50 is the latency at or under which at least half the samples finish, and p95 the same for 95%. With 100 samples sorted fastest to slowest, nearest-rank takes the 50th and 95th values. Both are in milliseconds.
-## RS-02 recorded experimental comparison
+## RS-01 — Original baseline
+
+One local run on 2026-12-06:
+
+- **Environment:** same as the 2026-12-07 run.
+- **Retrieval:** all 6 rows per query, as a sequential scan followed by a sort. The report emits the full plan for each new run.
+- **Limits:** warm numbers from a tiny corpus that vary with load. Cold-cache latency was not measured.
+
+| Case | Top IDs | Retrieval p50/p95 ms | Scoring p50/p95 ms | Combined p50/p95 ms |
+| --- | --- | --- | --- | --- |
+| exact | 001, 002, 003 | 2.510 / 3.437 | 0.049 / 0.087 | 2.605 / 3.493 |
+| partial | 001, 006 | 2.515 / 3.290 | 0.050 / 0.097 | 2.566 / 3.350 |
+| translated | 001, 002, 003 | 2.605 / 3.634 | 0.050 / 0.089 | 2.655 / 3.715 |
+| hard exclusion | 001, 002, 003 | 2.725 / 3.430 | 0.047 / 0.077 | 2.771 / 3.484 |
+
+All relevant fixture IDs appeared in the top 10, but the exclusion case also returned recipe 003, which contains peanuts. This is a known limitation, not evidence that hard exclusions work.
+
+## RS-02 — SQL candidate filtering comparison
 
 One run on 2026-12-07:
 
@@ -105,23 +122,7 @@ One run on 2026-12-07:
 - The filtered plan evaluated the substring and JSON array checks and removed 2,003, 2,004, 2,003, and 2,003 rows respectively.
 - `EXPLAIN ANALYZE` execution times were 14.92, 49.46, 32.98, and 14.16 ms filtered, versus 1.15, 1.98, 1.21, and 0.77 ms for the full scans.
 - Fewer transferred rows did not consistently lower retrieval or combined latency. This small synthetic run does not justify an index or schema change. Evaluate a representative workload and the JSON/substring access pattern first.
-## RS-01 historical full-corpus baseline
-
-One local run on 2026-12-06:
-
-- **Environment:** same as the 2026-12-07 run.
-- **Retrieval:** all 6 rows per query, as a sequential scan followed by a sort. The report emits the full plan for each new run.
-- **Limits:** warm numbers from a tiny corpus that vary with load. Cold-cache latency was not measured.
-
-| Case | Top IDs | Retrieval p50/p95 ms | Scoring p50/p95 ms | Combined p50/p95 ms |
-| --- | --- | --- | --- | --- |
-| exact | 001, 002, 003 | 2.510 / 3.437 | 0.049 / 0.087 | 2.605 / 3.493 |
-| partial | 001, 006 | 2.515 / 3.290 | 0.050 / 0.097 | 2.566 / 3.350 |
-| translated | 001, 002, 003 | 2.605 / 3.634 | 0.050 / 0.089 | 2.655 / 3.715 |
-| hard exclusion | 001, 002, 003 | 2.725 / 3.430 | 0.047 / 0.077 | 2.771 / 3.484 |
-
-All relevant fixture IDs appeared in the top 10, but the exclusion case also returned recipe 003, which contains peanuts. This is a known limitation, not evidence that hard exclusions work.
-## RS-03A twelve-query retrieval baseline
+## RS-03A — Twelve-query retrieval baseline
 
 Purpose: a lexical reference for the planned semantic retrieval work (Azure OpenAI embeddings, pgvector, hybrid keyword and vector retrieval, then evaluation). No embeddings, hybrid retrieval, or deployment change is part of this slice.
 
