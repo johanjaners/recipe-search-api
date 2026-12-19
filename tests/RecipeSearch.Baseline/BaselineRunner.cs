@@ -3,23 +3,41 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Pgvector;
+using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Api.Data;
 using RecipeSearch.Application.Services;
 using RecipeSearch.Domain.Models;
+using RecipeSearch.Infrastructure.AI;
 
 namespace RecipeSearch.Baseline;
 
 internal static class BaselineRunner
 {
-    public static async Task RunAsync(string connectionString)
+    public static async Task RunAsync(
+        string connectionString,
+        IRecipeEmbeddingGenerator vectorGenerator,
+        int maxInputs)
     {
         const int warmups = 10;
         const int samples = 100;
         const int distractors = 2000;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        var options = new DbContextOptionsBuilder<RecipeDbContext>().UseNpgsql(connection).Options;
+        await using (var extensionConnection = new NpgsqlConnection(connectionString))
+        {
+            await extensionConnection.OpenAsync();
+            await using var enableExtension = new NpgsqlCommand("CREATE EXTENSION IF NOT EXISTS vector", extensionConnection);
+            await enableExtension.ExecuteNonQueryAsync();
+        }
+
+        var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+        dataSourceBuilder.UseVector();
+        await using var dataSource = dataSourceBuilder.Build();
+        await using var connection = await dataSource.OpenConnectionAsync();
+
+        var options = new DbContextOptionsBuilder<RecipeDbContext>()
+            .UseNpgsql(connection, postgres => postgres.UseVector())
+            .Options;
         await using var db = new RecipeDbContext(options);
         await db.Database.ExecuteSqlRawAsync("""
             CREATE TEMPORARY TABLE "Recipes" (
@@ -28,14 +46,20 @@ internal static class BaselineRunner
                 "Source" text, "RecipeYield" text
             )
             """);
-        db.Recipes.AddRange(BaselineFixture.Recipes);
-        db.Recipes.AddRange(Enumerable.Range(0, distractors).Select(i => new Recipe
+        await db.Database.ExecuteSqlRawAsync($"""
+            CREATE TEMPORARY TABLE "RecipeEmbeddings" (
+                "RecipeId" text PRIMARY KEY, "Embedding" vector({RecipeEmbedding.Dimensions}) NOT NULL,
+                "ModelId" varchar(200) NOT NULL, "InputHash" varchar(64) NOT NULL
+            )
+            """);
+        var corpus = BaselineFixture.Recipes.Concat(Enumerable.Range(0, distractors).Select(i => new Recipe
         {
             Id = $"d{i:D5}",
             Name = $"Vegetable dish {i}",
             IngredientsRaw = "carrot\npotato",
             Ingredients = ["carrot", "potato"]
-        }));
+        })).ToArray();
+        db.Recipes.AddRange(corpus);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         await db.Database.ExecuteSqlRawAsync("""ANALYZE "Recipes" """);
@@ -43,11 +67,27 @@ internal static class BaselineRunner
         var repository = new EfRecipeRepository(db);
         var candidateRepository = new CandidateRecipeRepository(db);
         var ranker = new RecipeRankingService();
+        var vectorSearch = new RecipeVectorSearch(db, vectorGenerator);
+        var backfill = await new RecipeEmbeddingBackfill(db, vectorGenerator)
+            .RunAsync(
+                corpus.Take(maxInputs).ToArray(),
+                maxInputs,
+                batchSize: 32,
+                maxConcurrency: 4);
+        var targetCount = Math.Min(maxInputs, corpus.Length);
+        if (backfill.EmbeddedRecipes != targetCount || backfill.ProviderInputs > maxInputs)
+        {
+            throw new InvalidOperationException("The vector fixture backfill exceeded its requested input limit.");
+        }
+
+        await db.Database.ExecuteSqlRawAsync("""ANALYZE "RecipeEmbeddings" """);
         var reports = new List<object>();
         foreach (var item in BaselineFixture.Cases)
         {
             var full = new Measurements();
             var filtered = new Measurements();
+            var vectorMeasurements = new VectorMeasurements();
+            var vectorQuery = await vectorGenerator.GenerateAsync(RecipeEmbeddingText.ForQuery(item.Query));
             for (var iteration = -warmups; iteration < samples; iteration++)
             {
                 // Alternate order to avoid consistently favoring either path.
@@ -55,11 +95,13 @@ internal static class BaselineRunner
                 {
                     await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
                     await MeasureAsync(() => candidateRepository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
+                    await MeasureVectorAsync(iteration >= 0);
                 }
                 else
                 {
                     await MeasureAsync(() => candidateRepository.GetCandidatesAsync(item.Query), filtered, iteration >= 0);
                     await MeasureAsync(() => repository.GetAllAsync(), full, iteration >= 0);
+                    await MeasureVectorAsync(iteration >= 0);
                 }
             }
 
@@ -86,6 +128,12 @@ internal static class BaselineRunner
                     ingredient.Contains(item.ExcludedIngredient, StringComparison.OrdinalIgnoreCase)))
                 .Select(result => result.Recipe.Id).ToArray();
             var missedIds = item.RelevantIds.Where(id => !ids.Contains(id)).ToArray();
+            var vectorIds = vectorMeasurements.Results.Select(result => result.Recipe.Id).ToArray();
+            var vectorMissedIds = item.RelevantIds.Where(id => !vectorIds.Contains(id)).ToArray();
+            var vectorExcludedIds = item.ExcludedIngredient is null ? [] : vectorMeasurements.Results
+                .Where(result => result.Recipe.Ingredients.Any(ingredient =>
+                    ingredient.Contains(item.ExcludedIngredient, StringComparison.OrdinalIgnoreCase)))
+                .Select(result => result.Recipe.Id).ToArray();
             reports.Add(new
             {
                 item.Label, item.Category, item.Input, inputCharacters = item.Input.Length, interpretedQuery = item.Query, item.RelevantIds,
@@ -96,6 +144,22 @@ internal static class BaselineRunner
                 recallAt5 = (double)(item.RelevantIds.Length - missedIds.Length) / item.RelevantIds.Length,
                 exclusionSatisfied = item.ExcludedIngredient is null ? (bool?)null : excludedIds.Length == 0,
                 full = full.Report(), filtered = filtered.Report(),
+                vector = new
+                {
+                    candidateCount = vectorMeasurements.CandidateCount,
+                    topResults = vectorMeasurements.Results.Select(result => new
+                    {
+                        result.Recipe.Id,
+                        distance = result.Distance
+                    }),
+                    missedIds = vectorMissedIds,
+                    nonRelevantTopIds = vectorIds.Where(id => !item.RelevantIds.Contains(id)).ToArray(),
+                    item.ExcludedIngredient,
+                    excludedIds = vectorExcludedIds,
+                    recallAt5 = (double)(item.RelevantIds.Length - vectorMissedIds.Length) / item.RelevantIds.Length,
+                    exclusionSatisfied = item.ExcludedIngredient is null ? (bool?)null : vectorExcludedIds.Length == 0,
+                    retrievalMs = vectorMeasurements.Report()
+                },
                 fullPlan = await ExplainAsync(db.Recipes.AsNoTracking().OrderBy(recipe => recipe.Id)),
                 filteredPlan = await ExplainAsync(candidateRepository.CandidateQuery(item.Query))
             });
@@ -116,6 +180,22 @@ internal static class BaselineRunner
                     measurement.Combined.Add(Stopwatch.GetElapsedTime(start, ranked).TotalMilliseconds);
                 }
             }
+
+            async Task MeasureVectorAsync(bool record)
+            {
+                var start = Stopwatch.GetTimestamp();
+                var candidates = await vectorSearch.FindCandidatesAsync(
+                    vectorQuery,
+                    vectorGenerator.ModelId,
+                    BaselineFixture.Top);
+                var retrieved = Stopwatch.GetTimestamp();
+                vectorMeasurements.CandidateCount = backfill.EmbeddedRecipes;
+                vectorMeasurements.Results = candidates;
+                if (record)
+                {
+                    vectorMeasurements.Retrieval.Add(Stopwatch.GetElapsedTime(start, retrieved).TotalMilliseconds);
+                }
+            }
         }
 
         var edgeCases = await VerifyEdgeCasesAsync(db, repository, candidateRepository, ranker);
@@ -130,6 +210,12 @@ internal static class BaselineRunner
             top = BaselineFixture.Top,
             warmupsPerQuery = warmups,
             samplesPerQuery = samples,
+            vectorFixture = new
+            {
+                generator = vectorGenerator.ModelId,
+                backfill,
+                note = "Synthetic hashing vectors validate exact pgvector plumbing; they are not Azure OpenAI embeddings."
+            },
             modelLatency = "not measured; fixed preinterpreted queries",
             queryCount = BaselineFixture.Cases.Count,
             cases = reports,
@@ -233,6 +319,24 @@ internal static class BaselineRunner
             {
                 p50 = values[(int)Math.Ceiling(values.Count * 0.50) - 1],
                 p95 = values[(int)Math.Ceiling(values.Count * 0.95) - 1]
+            };
+        }
+
+    }
+
+    private sealed class VectorMeasurements
+    {
+        public List<double> Retrieval { get; } = [];
+        public int CandidateCount { get; set; }
+        public IReadOnlyList<RecipeVectorSearchResult> Results { get; set; } = [];
+
+        public object Report()
+        {
+            Retrieval.Sort();
+            return new
+            {
+                p50 = Retrieval[(int)Math.Ceiling(Retrieval.Count * 0.50) - 1],
+                p95 = Retrieval[(int)Math.Ceiling(Retrieval.Count * 0.95) - 1]
             };
         }
     }

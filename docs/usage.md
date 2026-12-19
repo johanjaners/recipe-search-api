@@ -5,7 +5,7 @@ Full setup, configuration, tests, and request examples for Recipe Search. See th
 ## Prerequisites
 
 - .NET 10 SDK
-- A PostgreSQL database. The API applies EF Core migrations at startup, so the database must be reachable but needs no manual schema setup.
+- A PostgreSQL database. The API applies EF Core migrations at startup; for the pgvector migration, the extension must already be installed or the startup database identity must have permission to create it.
 - An Azure OpenAI chat deployment, only when AI interpretation is enabled.
 - Docker, only for the optional disposable database tests and [search benchmark](search-baseline.md).
 
@@ -75,12 +75,12 @@ A hosted demo is linked from the [README](../README.md).
 dotnet test RecipeSearch.sln -c Release
 ```
 
-The tests cover search behavior, input and rate limits, deterministic fallback, model-attempt handling and the shared quota. Pull requests to `main` run the tests with a disposable PostgreSQL service in CI.
+The tests cover search behavior, input and rate limits, deterministic fallback, model-attempt handling, the shared quota, and exact pgvector migration/search behavior. Pull requests to `main` run the tests with a disposable pgvector-enabled PostgreSQL service in CI.
 
 To run the PostgreSQL quota test locally, start a disposable database (the API itself does not need to be containerized):
 
 ```bash
-docker run --rm --name recipe-search-quota-test -e POSTGRES_DB=recipe_search_test -e POSTGRES_USER=recipe_test -e POSTGRES_PASSWORD=recipe_test -p 127.0.0.1:55432:5432 -d postgres:16-alpine
+docker run --rm --name recipe-search-quota-test -e POSTGRES_DB=recipe_search_test -e POSTGRES_USER=recipe_test -e POSTGRES_PASSWORD=recipe_test -p 127.0.0.1:55432:5432 -d pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
 export RECIPE_TEST_POSTGRES='Host=127.0.0.1;Port=55432;Database=recipe_search_test;Username=recipe_test;Password=recipe_test'
 dotnet test RecipeSearch.sln -c Release
 docker stop recipe-search-quota-test
