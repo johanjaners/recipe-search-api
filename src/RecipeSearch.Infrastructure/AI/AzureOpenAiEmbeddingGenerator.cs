@@ -2,6 +2,7 @@ using Azure.AI.OpenAI;
 using System.ClientModel;
 using System.ClientModel.Primitives;
 using OpenAI.Embeddings;
+using System.Net.Http;
 
 namespace RecipeSearch.Infrastructure.AI;
 
@@ -16,7 +17,8 @@ public sealed class AzureOpenAiEmbeddingGenerator : IRecipeEmbeddingGenerator
         string deploymentName,
         string modelId,
         int dimensions,
-        TimeSpan? requestTimeout = null)
+        TimeSpan? requestTimeout = null,
+        AzureOpenAIClientOptions? clientOptions = null)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri) ||
             endpointUri.Scheme != Uri.UriSchemeHttps)
@@ -50,11 +52,9 @@ public sealed class AzureOpenAiEmbeddingGenerator : IRecipeEmbeddingGenerator
             throw new ArgumentOutOfRangeException(nameof(requestTimeout));
         }
 
-        var options = new AzureOpenAIClientOptions
-        {
-            RetryPolicy = new ClientRetryPolicy(0)
-        };
-        var client = new AzureOpenAIClient(endpointUri, new ApiKeyCredential(apiKey), options);
+        clientOptions ??= new AzureOpenAIClientOptions();
+        clientOptions.RetryPolicy = new ClientRetryPolicy(0);
+        var client = new AzureOpenAIClient(endpointUri, new ApiKeyCredential(apiKey), clientOptions);
 
         _client = client.GetEmbeddingClient(deploymentName);
         ModelId = $"{deploymentName}:{modelId}:dimensions-{dimensions}";
@@ -86,9 +86,14 @@ public sealed class AzureOpenAiEmbeddingGenerator : IRecipeEmbeddingGenerator
                 .WaitAsync(deadline.Token);
             return result.Value.ToFloats().ToArray();
         }
-        catch (ClientResultException ex) when (ex.Status == 408 || ex.Status == 429 || ex.Status >= 500)
+        catch (ClientResultException ex) when (
+            ex.Status == 0 || ex.Status == 408 || ex.Status == 429 || ex.Status >= 500)
         {
             throw new TransientEmbeddingException("Azure OpenAI returned a transient embedding error.", ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new TransientEmbeddingException("The Azure OpenAI embedding request failed before a response.", ex);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {

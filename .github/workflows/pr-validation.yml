@@ -22,7 +22,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U recipe_test -d recipe_search_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U recipe_test -d recipe_search_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10

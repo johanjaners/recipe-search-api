@@ -88,6 +88,14 @@ internal static class BaselineRunner
         db.ChangeTracker.Clear();
         await db.Database.ExecuteSqlRawAsync("""ANALYZE "Recipes" """);
 
+        var queryVectors = new Dictionary<string, float[]>(StringComparer.Ordinal);
+        foreach (var item in BaselineFixture.Cases)
+        {
+            var vector = await vectorGenerator.GenerateAsync(RecipeEmbeddingText.ForQuery(item.Query));
+            _ = EmbeddingVectorValidation.Create(vector, RecipeEmbeddingBackfill.Dimensions);
+            queryVectors.Add(item.Label, vector);
+        }
+
         var repository = new EfRecipeRepository(db);
         var candidateRepository = new CandidateRecipeRepository(db);
         var ranker = new RecipeRankingService();
@@ -111,7 +119,7 @@ internal static class BaselineRunner
             var full = new Measurements();
             var filtered = new Measurements();
             var vectorMeasurements = new VectorMeasurements();
-            var vectorQuery = await vectorGenerator.GenerateAsync(RecipeEmbeddingText.ForQuery(item.Query));
+            var vectorQuery = queryVectors[item.Label];
             for (var iteration = -warmups; iteration < samples; iteration++)
             {
                 // Alternate order to avoid consistently favoring either path.
@@ -231,6 +239,14 @@ internal static class BaselineRunner
             processorCount = Environment.ProcessorCount,
             postgresVersion = connection.PostgreSqlVersion.ToString(),
             corpusSize = BaselineFixture.Recipes.Count + distractors,
+            evaluationCorpus = new
+            {
+                lexicalCorpusSize = corpus.Length,
+                vectorCorpusSize = backfill.EmbeddedRecipes,
+                comparison = backfill.EmbeddedRecipes == corpus.Length
+                    ? "same corpus"
+                    : "cross-corpus; relevance and latency are not directly comparable"
+            },
             top = BaselineFixture.Top,
             warmupsPerQuery = warmups,
             samplesPerQuery = samples,

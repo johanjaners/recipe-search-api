@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -37,6 +38,26 @@ public sealed class RecipeVectorSearchTests
 
         await db.Database.MigrateAsync();
         await StartupMigrations.ApplyAsync(db);
+        Assert.True(await fixture.TableExistsAsync("RecipeEmbeddings"));
+    }
+
+    [DisposablePgvectorFact]
+    public async Task StartupMigrations_ChecksHistoryAfterWaitingForMigrationLock()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync(migrate: false);
+        await using var competingDb = fixture.CreateDbContext();
+        var historyRepository = competingDb.GetService<IHistoryRepository>();
+        await historyRepository.CreateIfNotExistsAsync();
+        await using var transaction = await competingDb.Database.BeginTransactionAsync();
+        using var migrationLock = await historyRepository.AcquireDatabaseLockAsync();
+        await competingDb.Database.MigrateAsync();
+
+        await using var startupDb = fixture.CreateDbContext();
+        var startup = StartupMigrations.ApplyAsync(startupDb);
+        await fixture.WaitForHistoryLockWaitAsync(TimeSpan.FromSeconds(10));
+        await transaction.CommitAsync();
+        await startup.WaitAsync(TimeSpan.FromSeconds(10));
+
         Assert.True(await fixture.TableExistsAsync("RecipeEmbeddings"));
     }
 
@@ -151,10 +172,18 @@ public sealed class RecipeVectorSearchTests
         Assert.Equal(3, repeatRun.SkippedRecipes);
         Assert.Equal(4, generator.Calls);
 
+        db.ChangeTracker.Clear();
         var updated = CreateRecipe("002", "Grilled salmon", "salmon", "lemon");
-        var changedRun = await backfill.RunAsync([updated], maxInputs: 1, maxConcurrency: 1);
+        db.Recipes.Attach(updated);
+        db.Entry(updated).Property(recipe => recipe.Name).IsModified = true;
+        db.Entry(updated).Property(recipe => recipe.Ingredients).IsModified = true;
+        db.Entry(updated).Property(recipe => recipe.IngredientsRaw).IsModified = true;
+        await db.SaveChangesAsync();
+        var staleInput = CreateRecipe("002", "Grilled fish", "fish", "lemon");
+        var changedRun = await backfill.RunAsync([staleInput], maxInputs: 1, maxConcurrency: 1);
         Assert.Equal(1, changedRun.EmbeddedRecipes);
         Assert.Equal(5, generator.Calls);
+        Assert.Equal(RecipeEmbeddingText.ForRecipe(updated), generator.Inputs.Last());
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
             backfill.RunAsync(recipes, maxInputs: 2));
@@ -288,10 +317,54 @@ public sealed class RecipeVectorSearchTests
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_embedding_commit();
             """);
         var updated = CreateRecipe("commit-001", "Updated fish curry", "fish");
+        db.ChangeTracker.Clear();
+        db.Recipes.Attach(updated);
+        db.Entry(updated).Property(item => item.Name).IsModified = true;
+        db.Entry(updated).Property(item => item.Ingredients).IsModified = true;
+        db.Entry(updated).Property(item => item.IngredientsRaw).IsModified = true;
+        await db.SaveChangesAsync();
         await Assert.ThrowsAsync<PostgresException>(() => backfill.RunAsync([updated], maxInputs: 2));
         await db.Database.ExecuteSqlRawAsync("""DROP TRIGGER reject_embedding_commit ON "RecipeEmbeddings" """);
         var updateRetry = await backfill.RunAsync([updated], maxInputs: 2);
         Assert.Equal(1, updateRetry.EmbeddedRecipes);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task Backfill_RejectsRecipeChangesDuringEmbeddingGeneration()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = fixture.CreateDbContext();
+        var recipe = CreateRecipe("race-001", "Grilled fish", "fish", "lemon");
+        db.Recipes.Add(recipe);
+        await db.SaveChangesAsync();
+        var generator = new BlockingEmbeddingGenerator();
+        var backfill = new RecipeEmbeddingBackfill(db, generator);
+        var task = backfill.RunAsync([recipe], maxInputs: 2);
+        await generator.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await using var updateDb = fixture.CreateDbContext();
+        var updated = CreateRecipe(recipe.Id, "Grilled salmon", "salmon", "lemon");
+        updateDb.Recipes.Attach(updated);
+        updateDb.Entry(updated).Property(item => item.Name).IsModified = true;
+        updateDb.Entry(updated).Property(item => item.Ingredients).IsModified = true;
+        updateDb.Entry(updated).Property(item => item.IngredientsRaw).IsModified = true;
+        await updateDb.SaveChangesAsync();
+        generator.Release.TrySetResult();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+        Assert.Empty(await db.RecipeEmbeddings.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public void QueryEmbeddingText_DoesNotDuplicateDetailsWithoutTranslation()
+    {
+        var text = RecipeEmbeddingText.ForQuery(new InterpretedQuery
+        {
+            Ingredients = ["fish"],
+            Keywords = ["curry"]
+        });
+
+        Assert.Equal("fish\ncurry", text);
     }
 
     [DisposablePgvectorFact]
@@ -341,6 +414,23 @@ public sealed class RecipeVectorSearchTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => BaselineRunner.RunAsync(
             "Host=127.0.0.1;Database=rs_baseline;Username=test", generator, 32, 15));
         Assert.Equal(0, generator.Calls);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task Benchmark_GeneratesQueryVectorsBeforeRecipeBackfill()
+    {
+        var generator = new FakeEmbeddingGenerator(ModelId, [1f, 2f], permanentFailureCall: 1);
+        var connectionString = Environment.GetEnvironmentVariable("RECIPE_TEST_POSTGRES")
+            ?? throw new InvalidOperationException("RECIPE_TEST_POSTGRES is required for pgvector integration tests.");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => BaselineRunner.RunAsync(
+            connectionString,
+            generator,
+            RecipeEmbeddingBackfill.MaximumInputsPerRun,
+            RecipeEmbeddingBackfill.MaximumInputsPerRun));
+
+        Assert.Equal(1, generator.Calls);
+        Assert.Equal(RecipeEmbeddingText.ForQuery(BaselineFixture.Cases[0].Query), generator.Inputs.Single());
     }
 
     [Fact]
@@ -397,10 +487,12 @@ public sealed class RecipeVectorSearchTests
         public string ModelId { get; } = modelId;
         public int Dimensions => RecipeEmbedding.Dimensions;
         public int Calls => Volatile.Read(ref _calls);
+        public ConcurrentQueue<string> Inputs { get; } = new();
 
         public Task<float[]> GenerateAsync(string text, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Inputs.Enqueue(text);
             var call = Interlocked.Increment(ref _calls);
             if (call == permanentFailureCall)
             {
@@ -421,6 +513,21 @@ public sealed class RecipeVectorSearchTests
             var padded = new float[Dimensions];
             Array.Copy(vector, padded, vector.Length);
             return Task.FromResult(padded);
+        }
+    }
+
+    private sealed class BlockingEmbeddingGenerator : IRecipeEmbeddingGenerator
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ModelId => "fixture-test:blocking-generator:dimensions-1536";
+        public int Dimensions => RecipeEmbedding.Dimensions;
+
+        public async Task<float[]> GenerateAsync(string text, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken);
+            return Enumerable.Repeat(1f, Dimensions).ToArray();
         }
     }
 
@@ -516,6 +623,33 @@ public sealed class RecipeVectorSearchTests
                 "SELECT to_regclass(@name) IS NOT NULL");
             command.Parameters.AddWithValue("name", $"\"{_schema}\".\"{tableName}\"");
             return (bool)(await command.ExecuteScalarAsync())!;
+        }
+
+        public async Task WaitForHistoryLockWaitAsync(TimeSpan timeout)
+        {
+            await using var command = _admin.CreateCommand("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_locks l
+                    JOIN pg_class c ON c.oid = l.relation
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = @schema
+                      AND c.relname = '__EFMigrationsHistory'
+                      AND NOT l.granted)
+                """);
+            command.Parameters.AddWithValue("schema", _schema);
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (await command.ExecuteScalarAsync() is true)
+                {
+                    return;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(25));
+            }
+
+            throw new TimeoutException("Startup did not wait for the migration history lock.");
         }
 
         public async ValueTask DisposeAsync()

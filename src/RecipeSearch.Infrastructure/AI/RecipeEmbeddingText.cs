@@ -14,7 +14,7 @@ public static class RecipeEmbeddingText
             query.Ingredients.Concat(query.Keywords)
                 .Select(value => value.Trim())
                 .Where(value => value.Length > 0));
-        var title = string.IsNullOrWhiteSpace(query.TranslatedQuery) ? details : query.TranslatedQuery;
+        var title = string.IsNullOrWhiteSpace(query.TranslatedQuery) ? string.Empty : query.TranslatedQuery;
         return Format(title, details);
     }
 

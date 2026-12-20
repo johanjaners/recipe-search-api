@@ -68,6 +68,15 @@ public sealed class RecipeEmbeddingBackfill(
         }
 
         var recipeIds = recipes.Select(recipe => recipe.Id).ToArray();
+        var storedRecipes = await dbContext.Recipes
+            .AsNoTracking()
+            .Where(recipe => recipeIds.Contains(recipe.Id))
+            .ToDictionaryAsync(recipe => recipe.Id, cancellationToken);
+        if (storedRecipes.Count != recipeIds.Length)
+        {
+            throw new InvalidOperationException("Every backfill recipe must exist in the database.");
+        }
+
         var existing = await dbContext.RecipeEmbeddings
             .Where(embedding => recipeIds.Contains(embedding.RecipeId))
             .ToDictionaryAsync(embedding => embedding.RecipeId, cancellationToken);
@@ -76,11 +85,11 @@ public sealed class RecipeEmbeddingBackfill(
             .OrderBy(recipe => recipe.Id, StringComparer.Ordinal)
             .Select(recipe =>
             {
-                var text = RecipeEmbeddingText.ForRecipe(recipe);
-                return new PendingEmbedding(recipe, text, GetInputHash(text));
+                var text = RecipeEmbeddingText.ForRecipe(storedRecipes[recipe.Id]);
+                return new PendingEmbedding(recipe.Id, text, GetInputHash(text));
             })
             .Where(item =>
-                !existing.TryGetValue(item.Recipe.Id, out var saved) ||
+                !existing.TryGetValue(item.RecipeId, out var saved) ||
                 saved.ModelId != generator.ModelId ||
                 saved.InputHash != item.InputHash)
             .ToArray();
@@ -111,25 +120,44 @@ public sealed class RecipeEmbeddingBackfill(
                             }
                         },
                         token);
-                    generated[item.Recipe.Id] = EmbeddingVectorValidation.Create(values, Dimensions);
+                    generated[item.RecipeId] = EmbeddingVectorValidation.Create(values, Dimensions);
                 });
 
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
             try
             {
+                var batchIds = batch.Select(item => item.RecipeId).ToArray();
+                var lockedRecipes = await dbContext.Recipes
+                    .FromSqlInterpolated($"""
+                        SELECT * FROM "Recipes"
+                        WHERE "Id" = ANY ({batchIds})
+                        ORDER BY "Id"
+                        FOR UPDATE
+                        """)
+                    .AsNoTracking()
+                    .ToDictionaryAsync(recipe => recipe.Id, cancellationToken);
+                if (lockedRecipes.Count != batch.Length ||
+                    batch.Any(item =>
+                        !lockedRecipes.TryGetValue(item.RecipeId, out var recipe) ||
+                        GetInputHash(RecipeEmbeddingText.ForRecipe(recipe)) != item.InputHash))
+                {
+                    throw new InvalidOperationException(
+                        "A recipe changed or was deleted during embedding generation; rerun the backfill.");
+                }
+
                 foreach (var item in batch)
                 {
-                    var embedding = existing.TryGetValue(item.Recipe.Id, out var saved)
+                    var embedding = existing.TryGetValue(item.RecipeId, out var saved)
                         ? saved
-                        : new RecipeEmbedding { RecipeId = item.Recipe.Id };
-                    embedding.Embedding = generated[item.Recipe.Id];
+                        : new RecipeEmbedding { RecipeId = item.RecipeId };
+                    embedding.Embedding = generated[item.RecipeId];
                     embedding.ModelId = generator.ModelId;
                     embedding.InputHash = item.InputHash;
 
-                    if (!existing.ContainsKey(item.Recipe.Id))
+                    if (!existing.ContainsKey(item.RecipeId))
                     {
                         dbContext.RecipeEmbeddings.Add(embedding);
-                        existing.Add(item.Recipe.Id, embedding);
+                        existing.Add(item.RecipeId, embedding);
                     }
                 }
 
@@ -140,7 +168,7 @@ public sealed class RecipeEmbeddingBackfill(
             {
                 foreach (var item in batch)
                 {
-                    if (existing.TryGetValue(item.Recipe.Id, out var embedding))
+                    if (existing.TryGetValue(item.RecipeId, out var embedding))
                     {
                         dbContext.Entry(embedding).State = EntityState.Detached;
                     }
@@ -206,7 +234,7 @@ public sealed class RecipeEmbeddingBackfill(
     private static string GetInputHash(string text) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-    private sealed record PendingEmbedding(Recipe Recipe, string Text, string InputHash);
+    private sealed record PendingEmbedding(string RecipeId, string Text, string InputHash);
 }
 
 public sealed record EmbeddingBackfillResult(
