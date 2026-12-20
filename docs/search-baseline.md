@@ -18,7 +18,7 @@ The benchmark-only candidate query:
 The hard-exclusion label is an evaluation constraint, not an implemented filter. Do not use this baseline as evidence of allergy safety.
 ## Reproduce
 
-Run from the repository root with .NET 10 and Docker, against a disposable PostgreSQL container:
+Run from the repository root with .NET 10 and Docker, against a disposable pgvector-enabled PostgreSQL container:
 
 - Trust authentication allows passwordless connections, and the published port is bound to loopback only.
 - The container has a unique name, an automatic host port, and an anonymous volume removed with it.
@@ -28,15 +28,17 @@ $name = 'recipe-baseline-' + [guid]::NewGuid().ToString('N')
 $containerId = $null
 $previousConnection = $env:RS_BASELINE_CONNECTION
 try {
-    $containerId = docker run -d --rm --name $name -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=rs_baseline -p 127.0.0.1::5432 postgres:17
+    $containerId = docker run -d --rm --name $name -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=rs_baseline -p 127.0.0.1::5432 pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
     if ($LASTEXITCODE -ne 0) { throw 'Could not start PostgreSQL.' }
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
-        docker exec $containerId pg_isready -U postgres -d rs_baseline *> $null
+        docker exec $containerId pg_isready -h 127.0.0.1 -U postgres -d rs_baseline *> $null
         if ($LASTEXITCODE -eq 0) { $ready = $true; break }
         Start-Sleep -Seconds 1
     }
     if (-not $ready) { throw 'PostgreSQL did not become ready.' }
+    docker exec $containerId psql -U postgres -d rs_baseline -c 'CREATE EXTENSION vector'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install vector in disposable PostgreSQL.' }
     $binding = docker port $containerId 5432/tcp
     if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:(\d+)$') {
         throw 'Could not determine the PostgreSQL host port.'
@@ -60,7 +62,8 @@ The harness fails if:
 
 - the connection is unavailable or the baseline IDs differ,
 - ordered IDs or scores differ between paths,
-- the selective case does not reduce transferred candidates.
+- the selective case does not reduce transferred candidates,
+- the pgvector extension is not preinstalled or the exact cosine query fails.
 
 Extra synthetic cases cover parsed and raw ingredients, name and partial-token matches, literal wildcards and escapes, case, Unicode, whitespace, and fallback. It uses a connection-local temporary table matching the recipe schema and does not alter the persistent schema.
 ## Method and metrics
@@ -169,6 +172,37 @@ Latency (ms, p50 / p95, full-corpus path over 2,016 rows, warm):
 - The twelve queries are a small hand-labeled set. Use them to compare retrieval strategies on the same fixture, not to estimate production relevance.
 
 Rerun with the steps in [Reproduce](#reproduce). To save the full JSON report, redirect the output of the `dotnet run` step. The earlier RS-01 and RS-02 sections remain as the historical record.
+
+## RS-03B — Exact pgvector reference
+
+This adds an internal exact cosine path and a repeatable synthetic-vector fixture backfill. It does not change the default API search or ranking. The PR benchmark uses `pgvector/pgvector:pg17` (digest `sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061`), PostgreSQL 17.12, pgvector 1.0.0, .NET 10.0.8, Windows 10.0.26300 x64, and 8 logical processors. No explicit container CPU/memory limit was set.
+
+**Important limit:** no Azure OpenAI embedding request was made. The repeatable run uses a deterministic synthetic hash-vector generator, not a language model. Its token-hash overlap is useful for exercising storage, validation, exact cosine ordering, ties, backfill, and the 12-query report; its results are not evidence of semantic relevance, model performance, or production latency. The same runner has a separate live Azure option, guarded by explicit CLI confirmation and restricted to a loopback disposable database. Do not use it until the embedding deployment/model version and a hard usage/spend budget are approved.
+
+**Run.** The harness created the separate temporary `RecipeEmbeddings` table, inserted the same 2,016 fixture rows, generated 2,016 deterministic 1,536-dimensional vectors in 63 committed batches (32 rows each), then ran each preinterpreted query through an exact cosine scan. All 12 queries used 10 untimed warmups and 100 measured retrievals. Candidate count was 2,016 for every query; the timing includes the model-identity guard, exact PostgreSQL ordering and EF materialization, but excludes query-vector generation, fixture setup, and any live-model latency. Nearest-rank p50/p95 are reported in milliseconds. There was no HNSW or other approximate index.
+
+| Query | Top 5 IDs (synthetic hash vectors) | Missed relevant IDs | Recall@5 | Exclusion violation | Retrieval p50/p95 ms |
+| --- | --- | --- | ---: | --- | ---: |
+| exact | 002, 001, d01600, 003, 004 | — | 1.00 | — | 37.6 / 57.7 |
+| partial | 006, 001, d01792, 002, 003 | — | 1.00 | — | 33.2 / 48.1 |
+| translated | 001, 002, 003, d01600, 004 | — | 1.00 | — | 33.7 / 57.5 |
+| hard exclusion | 002, 001, d01600, 003, 004 | — | 1.00 | 003 (peanuts) | 27.7 / 51.1 |
+| sv-salmon-dill | 011, 010, d00347, d00602, d00857 | — | 1.00 | — | 29.0 / 38.4 |
+| sv-pancakes | 008, d00900, 001, 002, 003 | — | 1.00 | — | 31.2 / 94.4 |
+| sv-meatballs-cream | d00302, 011, d00136, d00220, d00288 | 007 | 0.00 | — | 28.4 / 48.7 |
+| synonym-minced-meat | 012, d00499, d00981, d01344, 001 | 007 | 0.00 | — | 27.4 / 38.5 |
+| synonym-mushroom-soup | 013, 015, 005, d00534, d00621 | — | 1.00 | — | 23.3 / 39.2 |
+| synonym-garbanzo | d01193, 001, 002, 003, 004 | 016 | 0.00 | — | 23.6 / 38.1 |
+| exact-lingonberries | 014, d01074, d01422, 001, 002 | — | 1.00 | — | 33.2 / 60.1 |
+| exact-parmesan | d00731, 013, 001, 002, 003 | — | 1.00 | — | 26.1 / 37.8 |
+
+The synthetic path found 14 of 17 labeled IDs in the top five (9 of 12 queries had full recall), like the lexical baseline on this fixture; the tie does not indicate equivalent semantic retrieval. The hard-exclusion query still returned recipe 003. Exclusions remain evaluation labels only. The measured retrieval p50 range was 23.3–37.6 ms and p95 range 37.8–94.4 ms on this shared machine; these are a local exact-scan plumbing result, not a production performance claim.
+
+**Provider and extension checks.** `Pgvector.EntityFrameworkCore` 0.3.0 documents EF Core 10 support; restore resolved EF Core 10.0.15 and Npgsql 10.0.4 with the repository's existing Npgsql EF Core 10.0.4 provider. The existing Azure.AI.OpenAI 2.1.0 package exposes `AzureOpenAIClient.GetEmbeddingClient`; the adapter uses an injectable offline transport to test request dimensions, response parsing, timeout, cancellation, and transient errors without live Azure calls. On the disposable pgvector image, `CREATE EXTENSION vector` succeeded for the CI-style `recipe_test` superuser and failed for a non-superuser (`Must be superuser to create this extension`). Startup does not apply the vector migration. Separate application requires owner approval and an extension-preinstalled database or a suitably privileged migration identity. Hosted check (2026-12-20): both Neon databases run PostgreSQL 18.7, and pgvector 0.8.7 is trusted on both. On a separate synthetic development database, the database owner role applied the migration through the EF idempotent script. It verified `vector(1536)`, the cascading foreign key, exact cosine ordering, rejection of wrong-dimension vectors, and an idempotent re-run. In production, read-only checks of the same owner role confirmed `neon_superuser` membership, `CREATE` on the database and schema, and ownership of `Recipes` and the migrations history table. The production vector migration was not run. The application runtime identity and a live Azure deployment were not inspected or changed.
+
+The benchmark prepares and validates all 12 query vectors before recipe backfill, so a failed query embedding does not incur recipe embedding cost. Live mode embeds at most half the recipe-input cap to reserve one retry per recipe. The emitted report gives both lexical and vector corpus sizes and marks a differing population as a cross-corpus comparison; relevance and retrieval latency from those populations are not directly comparable.
+
+For any live Azure run, use `--live-azure --confirm-live-model-spend --max-inputs <32..2016>` and configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`, and `AZURE_OPENAI_EMBEDDING_MODEL_ID` only after approval. The model ID must be `text-embedding-3-small:<version>` or `text-embedding-3-large:<version>`; deployment identity must be independently confirmed. The recipe corpus is half the input cap, leaving one retry per recipe and including all labeled recipes. Twelve query embeddings are additional provider inputs. All reported synthetic results remain separate from any later live-model report.
 
 ## Compare a later retrieval change
 

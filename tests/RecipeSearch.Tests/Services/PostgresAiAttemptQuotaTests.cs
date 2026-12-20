@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Api.Data;
+using RecipeSearch.Tests.Data;
 
 namespace RecipeSearch.Tests.Services;
 
@@ -16,6 +18,7 @@ public sealed class DisposablePostgresFactAttribute : FactAttribute
     }
 }
 
+[Collection("DisposablePostgres")]
 public class PostgresAiAttemptQuotaTests
 {
     [DisposablePostgresFact]
@@ -38,11 +41,13 @@ public class PostgresAiAttemptQuotaTests
 
         try
         {
-            builder.SearchPath = schema;
+            builder.SearchPath = $"{schema},public";
             builder.MaxPoolSize = 8;
             await using var source = NpgsqlDataSource.Create(builder.ConnectionString);
             await using var secondSource = NpgsqlDataSource.Create(builder.ConnectionString);
-            var options = new DbContextOptionsBuilder<RecipeDbContext>().UseNpgsql(source).Options;
+            var options = new DbContextOptionsBuilder<RecipeDbContext>()
+                .UseNpgsql(source, postgres => postgres.UseVector())
+                .Options;
             await using (var db = new RecipeDbContext(options))
             {
                 await db.Database.MigrateAsync();

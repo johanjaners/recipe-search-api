@@ -27,9 +27,11 @@ flowchart LR
 
 ## Search path comparison
 
-Two retrieval paths share the same C# ranker: loading every recipe, versus filtering in PostgreSQL and loading only candidates.
+Two lexical retrieval paths share the same C# ranker: loading every recipe, versus filtering in PostgreSQL and loading only candidates.
 
 On a synthetic corpus of 2,006 recipes, filtering cut candidates from 2,006 to 2 or 3 per query and returned identical ranked results. Combined retrieval and ranking latency was mixed: at p50, filtering was faster in one of four cases, slower in two, and about equal in one. The application therefore **uses the full-corpus path by default**; filtering is benchmark-only. The [benchmark report](docs/search-baseline.md) has the workload, timings, and limits.
+
+An exact pgvector cosine path is also benchmark-only. Its current fixture uses deterministic synthetic hash vectors, not Azure OpenAI embeddings, so it is only a storage and query-plumbing check.
 
 ## Documentation
 
@@ -40,5 +42,5 @@ On a synthetic corpus of 2,006 recipes, filtering cut candidates from 2,006 to 2
 ## Limitations
 
 - Retrieval loads the full recipe set before ranking.
-- Ranking is rule-based; there is no semantic search.
+- There is no production semantic search; exact vector retrieval is benchmark-only and has no live-model relevance evidence.
 - Exclusions in a query, such as "no peanuts", are not enforced.

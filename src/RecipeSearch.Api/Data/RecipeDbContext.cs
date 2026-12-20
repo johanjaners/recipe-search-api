@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Domain.Models;
 
 namespace RecipeSearch.Api.Data;
@@ -9,9 +10,12 @@ public class RecipeDbContext(DbContextOptions<RecipeDbContext> options) : DbCont
 {
     public DbSet<Recipe> Recipes => Set<Recipe>();
     public DbSet<AiAttemptQuota> AiAttemptQuotas => Set<AiAttemptQuota>();
+    public DbSet<RecipeEmbedding> RecipeEmbeddings => Set<RecipeEmbedding>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.HasPostgresExtension("vector");
+
         var ingredientsComparer = new ValueComparer<IReadOnlyList<string>>(
             (left, right) => left != null && right != null && left.SequenceEqual(right),
             value => value.Aggregate(0, (hash, item) => HashCode.Combine(hash, item.GetHashCode())),
@@ -41,6 +45,21 @@ public class RecipeDbContext(DbContextOptions<RecipeDbContext> options) : DbCont
         {
             entity.HasKey(quota => quota.Id);
             entity.Property(quota => quota.Id).ValueGeneratedNever();
+        });
+
+        modelBuilder.Entity<RecipeEmbedding>(entity =>
+        {
+            entity.HasKey(embedding => embedding.RecipeId);
+            entity.Property(embedding => embedding.RecipeId).ValueGeneratedNever();
+            entity.Property(embedding => embedding.Embedding)
+                .HasColumnType($"vector({RecipeEmbedding.Dimensions})")
+                .IsRequired();
+            entity.Property(embedding => embedding.ModelId).HasMaxLength(200).IsRequired();
+            entity.Property(embedding => embedding.InputHash).HasMaxLength(64).IsRequired();
+            entity.HasOne<Recipe>()
+                .WithMany()
+                .HasForeignKey(embedding => embedding.RecipeId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
     }
 }

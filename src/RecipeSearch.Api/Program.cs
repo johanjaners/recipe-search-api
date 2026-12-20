@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Api;
 using RecipeSearch.Api.Data;
 using RecipeSearch.Api.Extensions;
@@ -26,9 +27,13 @@ if (dailyLimit is < 1 or > 100)
     throw new InvalidOperationException("AzureOpenAI:DailyAttemptLimit must be between 1 and 100.");
 }
 
-builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+dataSourceBuilder.UseVector();
+builder.Services.AddSingleton(_ => dataSourceBuilder.Build());
 builder.Services.AddDbContext<RecipeDbContext>((services, options) =>
-    options.UseNpgsql(services.GetRequiredService<NpgsqlDataSource>()));
+    options.UseNpgsql(
+        services.GetRequiredService<NpgsqlDataSource>(),
+        postgres => postgres.UseVector()));
 builder.Services.AddSingleton<IAiAttemptQuota>(services =>
     new PostgresAiAttemptQuota(services.GetRequiredService<NpgsqlDataSource>(), dailyLimit));
 builder.Services.AddRequestControls(builder.Configuration);
@@ -42,7 +47,7 @@ var app = builder.Build();
 await using (var scope = app.Services.CreateAsyncScope())
 {
     var dbContext = scope.ServiceProvider.GetRequiredService<RecipeDbContext>();
-    await dbContext.Database.MigrateAsync();
+    await StartupMigrations.ApplyAsync(dbContext);
 }
 
 app.UseSwagger();

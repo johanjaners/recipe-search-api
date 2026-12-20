@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
+using Pgvector;
 using RecipeSearch.Api.Data;
 
 #nullable disable
@@ -20,6 +21,7 @@ namespace RecipeSearch.Api.Data.Migrations
                 .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
+            NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "vector");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
             modelBuilder.Entity("RecipeSearch.Api.Data.AiAttemptQuota", b =>
@@ -36,6 +38,30 @@ namespace RecipeSearch.Api.Data.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("AiAttemptQuotas");
+                });
+
+            modelBuilder.Entity("RecipeSearch.Api.Data.RecipeEmbedding", b =>
+                {
+                    b.Property<string>("RecipeId")
+                        .HasColumnType("text");
+
+                    b.Property<Vector>("Embedding")
+                        .IsRequired()
+                        .HasColumnType("vector(1536)");
+
+                    b.Property<string>("InputHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ModelId")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.HasKey("RecipeId");
+
+                    b.ToTable("RecipeEmbeddings");
                 });
 
             modelBuilder.Entity("RecipeSearch.Domain.Models.Recipe", b =>
@@ -73,6 +99,15 @@ namespace RecipeSearch.Api.Data.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("Recipes");
+                });
+
+            modelBuilder.Entity("RecipeSearch.Api.Data.RecipeEmbedding", b =>
+                {
+                    b.HasOne("RecipeSearch.Domain.Models.Recipe", null)
+                        .WithMany()
+                        .HasForeignKey("RecipeId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 #pragma warning restore 612, 618
         }
