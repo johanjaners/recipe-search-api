@@ -5,7 +5,7 @@ Full setup, configuration, tests, and request examples for Recipe Search. See th
 ## Prerequisites
 
 - .NET 10 SDK
-- A PostgreSQL database. The API applies EF Core migrations at startup; for the pgvector migration, the extension must already be installed or the startup database identity must have permission to create it.
+- A PostgreSQL database. API startup applies migrations through the quota migration; the benchmark-only vector migration requires separate approval and application.
 - An Azure OpenAI chat deployment, only when AI interpretation is enabled.
 - Docker, only for the optional disposable database tests and [search benchmark](search-baseline.md).
 

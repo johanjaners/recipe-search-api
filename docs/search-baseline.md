@@ -37,6 +37,8 @@ try {
         Start-Sleep -Seconds 1
     }
     if (-not $ready) { throw 'PostgreSQL did not become ready.' }
+    docker exec $containerId psql -U postgres -d rs_baseline -c 'CREATE EXTENSION vector'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install vector in disposable PostgreSQL.' }
     $binding = docker port $containerId 5432/tcp
     if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:(\d+)$') {
         throw 'Could not determine the PostgreSQL host port.'
@@ -61,7 +63,7 @@ The harness fails if:
 - the connection is unavailable or the baseline IDs differ,
 - ordered IDs or scores differ between paths,
 - the selective case does not reduce transferred candidates,
-- the pgvector extension cannot be created or the exact cosine query fails.
+- the pgvector extension is not preinstalled or the exact cosine query fails.
 
 Extra synthetic cases cover parsed and raw ingredients, name and partial-token matches, literal wildcards and escapes, case, Unicode, whitespace, and fallback. It uses a connection-local temporary table matching the recipe schema and does not alter the persistent schema.
 ## Method and metrics
@@ -196,9 +198,9 @@ This adds an internal exact cosine path and a repeatable synthetic-vector fixtur
 
 The synthetic path found 14 of 17 labeled IDs in the top five (9 of 12 queries had full recall), like the lexical baseline on this fixture; the tie does not indicate equivalent semantic retrieval. The hard-exclusion query still returned recipe 003. Exclusions remain evaluation labels only. The measured retrieval p50 range was 23.3–37.6 ms and p95 range 37.8–94.4 ms on this shared machine; these are a local exact-scan plumbing result, not a production performance claim.
 
-**Provider and extension checks.** `Pgvector.EntityFrameworkCore` 0.3.0 documents EF Core 10 support; restore resolved EF Core 10.0.15 and Npgsql 10.0.4 with the repository's existing Npgsql EF Core 10.0.4 provider. The existing Azure.AI.OpenAI 2.1.0 package exposes `AzureOpenAIClient.GetEmbeddingClient`. On the disposable pgvector image, `CREATE EXTENSION vector` succeeded for the CI-style `recipe_test` superuser and failed for a non-superuser (`Must be superuser to create this extension`). Because the API applies migrations at startup, the target database must have the extension preinstalled by an owner or the migration connection must have the required privilege. Hosted/production permissions and a live Azure model deployment were not inspected or changed.
+**Provider and extension checks.** `Pgvector.EntityFrameworkCore` 0.3.0 documents EF Core 10 support; restore resolved EF Core 10.0.15 and Npgsql 10.0.4 with the repository's existing Npgsql EF Core 10.0.4 provider. The existing Azure.AI.OpenAI 2.1.0 package exposes `AzureOpenAIClient.GetEmbeddingClient`. On the disposable pgvector image, `CREATE EXTENSION vector` succeeded for the CI-style `recipe_test` superuser and failed for a non-superuser (`Must be superuser to create this extension`). Startup does not apply the vector migration. Separate application requires owner approval and an extension-preinstalled database or a suitably privileged migration identity. Hosted permissions and a live Azure deployment were not inspected or changed.
 
-For any live Azure run, use `--live-azure --confirm-live-model-spend --max-inputs <1..2016>` and configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`, and `AZURE_OPENAI_EMBEDDING_MODEL_ID` only after approval. The input limit includes retries; query embeddings are additional provider inputs. All reported synthetic results remain separate from any later live-model report.
+For any live Azure run, use `--live-azure --confirm-live-model-spend --max-inputs <32..2016>` and configure `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`, and `AZURE_OPENAI_EMBEDDING_MODEL_ID` only after approval. The model ID must be `text-embedding-3-small:<version>` or `text-embedding-3-large:<version>`; deployment identity must be independently confirmed. The recipe corpus is half the input cap, leaving one retry per recipe and including all labeled recipes. Twelve query embeddings are additional provider inputs. All reported synthetic results remain separate from any later live-model report.
 
 ## Compare a later retrieval change
 

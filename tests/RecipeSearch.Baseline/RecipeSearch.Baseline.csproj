@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\RecipeSearch.Api\RecipeSearch.Api.csproj" />
+    <InternalsVisibleTo Include="RecipeSearch.Tests" />
   </ItemGroup>
 </Project>

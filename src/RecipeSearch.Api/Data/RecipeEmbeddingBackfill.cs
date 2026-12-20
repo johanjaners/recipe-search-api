@@ -115,24 +115,39 @@ public sealed class RecipeEmbeddingBackfill(
                 });
 
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
-            foreach (var item in batch)
+            try
             {
-                var embedding = existing.TryGetValue(item.Recipe.Id, out var saved)
-                    ? saved
-                    : new RecipeEmbedding { RecipeId = item.Recipe.Id };
-                embedding.Embedding = generated[item.Recipe.Id];
-                embedding.ModelId = generator.ModelId;
-                embedding.InputHash = item.InputHash;
-
-                if (!existing.ContainsKey(item.Recipe.Id))
+                foreach (var item in batch)
                 {
-                    dbContext.RecipeEmbeddings.Add(embedding);
-                    existing.Add(item.Recipe.Id, embedding);
-                }
-            }
+                    var embedding = existing.TryGetValue(item.Recipe.Id, out var saved)
+                        ? saved
+                        : new RecipeEmbedding { RecipeId = item.Recipe.Id };
+                    embedding.Embedding = generated[item.Recipe.Id];
+                    embedding.ModelId = generator.ModelId;
+                    embedding.InputHash = item.InputHash;
 
-            await dbContext.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+                    if (!existing.ContainsKey(item.Recipe.Id))
+                    {
+                        dbContext.RecipeEmbeddings.Add(embedding);
+                        existing.Add(item.Recipe.Id, embedding);
+                    }
+                }
+
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+            }
+            catch
+            {
+                foreach (var item in batch)
+                {
+                    if (existing.TryGetValue(item.Recipe.Id, out var embedding))
+                    {
+                        dbContext.Entry(embedding).State = EntityState.Detached;
+                    }
+                }
+
+                throw;
+            }
             batches++;
         }
 
@@ -169,8 +184,18 @@ public sealed class RecipeEmbeddingBackfill(
 
                 await Task.Delay(RetryDelay, cancellationToken);
             }
-            catch (TransientEmbeddingException) when (attempt < MaximumAttempts)
+            catch (TransientEmbeddingException) when (attempt < MaximumAttempts && !cancellationToken.IsCancellationRequested)
             {
+                await Task.Delay(RetryDelay, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (attempt == MaximumAttempts)
+                {
+                    throw;
+                }
+
                 await Task.Delay(RetryDelay, cancellationToken);
             }
         }

@@ -25,6 +25,7 @@ public sealed class RecipeVectorSearch(
             throw new InvalidOperationException("The query embedding model identity or dimension is incompatible.");
         }
 
+        await EnsureCompatibleModelAsync(generator.ModelId, cancellationToken);
         var text = RecipeEmbeddingText.ForQuery(query);
         var vectorValues = await generator.GenerateAsync(text, cancellationToken);
         return await FindCandidatesAsync(vectorValues, generator.ModelId, top, cancellationToken);
@@ -48,12 +49,7 @@ public sealed class RecipeVectorSearch(
 
         var vector = EmbeddingVectorValidation.Create(queryValues, RecipeEmbedding.Dimensions);
 
-        if (await dbContext.RecipeEmbeddings.AsNoTracking()
-                .AnyAsync(embedding => embedding.ModelId != modelId, cancellationToken))
-        {
-            throw new InvalidOperationException(
-                "Recipe embeddings use an incompatible model identity; re-embed the fixture before searching.");
-        }
+        await EnsureCompatibleModelAsync(modelId, cancellationToken);
 
         return await dbContext.RecipeEmbeddings
             .AsNoTracking()
@@ -73,6 +69,16 @@ public sealed class RecipeVectorSearch(
             .Take(top)
             .Select(result => new RecipeVectorSearchResult(result.Recipe, result.Distance))
             .ToListAsync(cancellationToken);
+    }
+
+    private async Task EnsureCompatibleModelAsync(string modelId, CancellationToken cancellationToken)
+    {
+        if (await dbContext.RecipeEmbeddings.AsNoTracking()
+                .AnyAsync(embedding => embedding.ModelId != modelId, cancellationToken))
+        {
+            throw new InvalidOperationException(
+                "Recipe embeddings use an incompatible model identity; re-embed the fixture before searching.");
+        }
     }
 }
 

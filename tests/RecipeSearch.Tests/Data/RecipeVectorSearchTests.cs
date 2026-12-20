@@ -5,6 +5,7 @@ using Npgsql;
 using Pgvector;
 using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Api.Data;
+using RecipeSearch.Baseline;
 using RecipeSearch.Domain.Models;
 using RecipeSearch.Infrastructure.AI;
 
@@ -22,8 +23,23 @@ public sealed class DisposablePgvectorFactAttribute : FactAttribute
     }
 }
 
+[Collection("DisposablePostgres")]
 public sealed class RecipeVectorSearchTests
 {
+    [DisposablePgvectorFact]
+    public async Task StartupMigrations_StopsBeforeVectorAndDoesNotRollbackAppliedVector()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync(migrate: false);
+        await using var db = fixture.CreateDbContext();
+        await StartupMigrations.ApplyAsync(db);
+        Assert.False(await fixture.TableExistsAsync("RecipeEmbeddings"));
+        Assert.Contains("20261212121859_AddAiAttemptQuota", await db.Database.GetAppliedMigrationsAsync());
+
+        await db.Database.MigrateAsync();
+        await StartupMigrations.ApplyAsync(db);
+        Assert.True(await fixture.TableExistsAsync("RecipeEmbeddings"));
+    }
+
     [DisposablePgvectorFact]
     public async Task Migration_IsAdditive_AndCanBeRolledBackAndReapplied()
     {
@@ -105,6 +121,7 @@ public sealed class RecipeVectorSearchTests
             Ingredients = ["fish"],
             TranslatedQuery = "fish"
         }));
+        Assert.Equal(1, generator.Calls);
     }
 
     [DisposablePgvectorFact]
@@ -187,13 +204,16 @@ public sealed class RecipeVectorSearchTests
 
         var generator = new SlowEmbeddingGenerator();
         var backfill = new RecipeEmbeddingBackfill(db, generator, TimeSpan.FromSeconds(5));
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => backfill.RunAsync(
+        using var cancellation = new CancellationTokenSource();
+        var task = backfill.RunAsync(
             recipes,
             maxInputs: 4,
             batchSize: 2,
             maxConcurrency: 1,
-            cancellationToken: cancellation.Token));
+            cancellationToken: cancellation.Token);
+        await generator.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
         Assert.Empty(await db.RecipeEmbeddings.ToListAsync());
         Assert.Equal(1, generator.Calls);
     }
@@ -236,6 +256,91 @@ public sealed class RecipeVectorSearchTests
             .OrderBy(embedding => embedding.RecipeId)
             .Select(embedding => embedding.RecipeId)
             .ToListAsync());
+    }
+
+    [DisposablePgvectorFact]
+    public async Task Backfill_CommitFailureCanBeRetriedWithSameContext()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = fixture.CreateDbContext();
+        var recipe = CreateRecipe("commit-001", "Fish curry", "fish");
+        db.Recipes.Add(recipe);
+        await db.SaveChangesAsync();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION reject_embedding_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'test commit failure'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_embedding_commit
+            AFTER INSERT OR UPDATE ON "RecipeEmbeddings"
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_embedding_commit();
+            """);
+
+        var backfill = new RecipeEmbeddingBackfill(db, new FakeEmbeddingGenerator(ModelId, [1f, 2f]));
+        await Assert.ThrowsAsync<PostgresException>(() => backfill.RunAsync([recipe], maxInputs: 2));
+        Assert.Empty(await db.RecipeEmbeddings.AsNoTracking().ToListAsync());
+        await db.Database.ExecuteSqlRawAsync("""DROP TRIGGER reject_embedding_commit ON "RecipeEmbeddings" """);
+        var retry = await backfill.RunAsync([recipe], maxInputs: 2);
+        Assert.Equal(1, retry.EmbeddedRecipes);
+        Assert.Single(await db.RecipeEmbeddings.AsNoTracking().ToListAsync());
+
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE CONSTRAINT TRIGGER reject_embedding_commit
+            AFTER INSERT OR UPDATE ON "RecipeEmbeddings"
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_embedding_commit();
+            """);
+        var updated = CreateRecipe("commit-001", "Updated fish curry", "fish");
+        await Assert.ThrowsAsync<PostgresException>(() => backfill.RunAsync([updated], maxInputs: 2));
+        await db.Database.ExecuteSqlRawAsync("""DROP TRIGGER reject_embedding_commit ON "RecipeEmbeddings" """);
+        var updateRetry = await backfill.RunAsync([updated], maxInputs: 2);
+        Assert.Equal(1, updateRetry.EmbeddedRecipes);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task Backfill_RetriesProviderTimeoutWithinBudget()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = fixture.CreateDbContext();
+        var recipe = CreateRecipe("retry-timeout", "Fish curry", "fish");
+        db.Recipes.Add(recipe);
+        await db.SaveChangesAsync();
+        var generator = new FakeEmbeddingGenerator(ModelId, [1f, 2f], timeoutFailures: 1);
+        var result = await new RecipeEmbeddingBackfill(db, generator).RunAsync([recipe], maxInputs: 2);
+        Assert.Equal(2, result.ProviderInputs);
+        Assert.Equal(2, generator.Calls);
+        Assert.Single(await db.RecipeEmbeddings.ToListAsync());
+
+        var secondRecipe = CreateRecipe("retry-budget", "Chicken rice", "chicken");
+        db.Recipes.Add(secondRecipe);
+        await db.SaveChangesAsync();
+        var limitedGenerator = new FakeEmbeddingGenerator(ModelId, [1f, 2f], timeoutFailures: 1);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new RecipeEmbeddingBackfill(db, limitedGenerator).RunAsync([secondRecipe], maxInputs: 1));
+        Assert.Equal(1, limitedGenerator.Calls);
+        Assert.False(await db.RecipeEmbeddings.AnyAsync(item => item.RecipeId == secondRecipe.Id));
+    }
+
+    [Fact]
+    public void AzureEmbeddingGenerator_RejectsUnknownModelsAndDimensionsBeforeCalls()
+    {
+        Assert.Throws<ArgumentException>(() => new AzureOpenAiEmbeddingGenerator(
+            "https://example.openai.azure.com", "test-key", "test-deployment", "unknown:1", 1536));
+        Assert.Throws<ArgumentException>(() => new AzureOpenAiEmbeddingGenerator(
+            "https://example.openai.azure.com", "test-key", "test-deployment", "text-embedding-3-small:1", 3072));
+        Assert.Throws<ArgumentException>(() => new AzureOpenAiEmbeddingGenerator(
+            "https://example.openai.azure.com", "test-key", "test-deployment", "text-embedding-3-small", 1536));
+        var generator = new AzureOpenAiEmbeddingGenerator(
+            "https://example.openai.azure.com", "test-key", "test-deployment", "text-embedding-3-large:1", 1536);
+        Assert.Equal(1536, generator.Dimensions);
+    }
+
+    [Fact]
+    public async Task Benchmark_RejectsUnsafeDatabaseAndIncompleteLabelsBeforeProviderCalls()
+    {
+        var generator = new FakeEmbeddingGenerator(ModelId, [1f, 2f]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => BaselineRunner.RunAsync(
+            "Host=example.com;Database=rs_baseline;Username=test", generator, 32, 16));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => BaselineRunner.RunAsync(
+            "Host=127.0.0.1;Database=rs_baseline;Username=test", generator, 32, 15));
+        Assert.Equal(0, generator.Calls);
     }
 
     [Fact]
@@ -282,10 +387,12 @@ public sealed class RecipeVectorSearchTests
         string modelId,
         float[] vector,
         int transientFailures = 0,
-        int permanentFailureCall = -1) : IRecipeEmbeddingGenerator
+        int permanentFailureCall = -1,
+        int timeoutFailures = 0) : IRecipeEmbeddingGenerator
     {
         private int _calls;
         private int _remainingFailures = transientFailures;
+        private int _remainingTimeouts = timeoutFailures;
 
         public string ModelId { get; } = modelId;
         public int Dimensions => RecipeEmbedding.Dimensions;
@@ -298,6 +405,11 @@ public sealed class RecipeVectorSearchTests
             if (call == permanentFailureCall)
             {
                 return Task.FromException<float[]>(new InvalidOperationException("Deterministic provider failure."));
+            }
+
+            if (Interlocked.Decrement(ref _remainingTimeouts) >= 0)
+            {
+                return Task.FromException<float[]>(new TimeoutException("Deterministic provider timeout."));
             }
 
             if (Interlocked.Decrement(ref _remainingFailures) >= 0)
@@ -316,6 +428,7 @@ public sealed class RecipeVectorSearchTests
     {
         private int _calls;
 
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string ModelId => "fixture-test:slow-generator:dimensions-1536";
         public int Dimensions => RecipeEmbedding.Dimensions;
         public int Calls => Volatile.Read(ref _calls);
@@ -323,6 +436,7 @@ public sealed class RecipeVectorSearchTests
         public async Task<float[]> GenerateAsync(string text, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref _calls);
+            Started.TrySetResult();
             await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
             return Enumerable.Repeat(1f, Dimensions).ToArray();
         }
@@ -341,7 +455,7 @@ public sealed class RecipeVectorSearchTests
             _admin = admin;
         }
 
-        public static async Task<PostgresFixture> CreateAsync()
+        public static async Task<PostgresFixture> CreateAsync(bool migrate = true)
         {
             var connectionString = Environment.GetEnvironmentVariable("RECIPE_TEST_POSTGRES")
                 ?? throw new InvalidOperationException("RECIPE_TEST_POSTGRES is required for pgvector integration tests.");
@@ -353,11 +467,6 @@ public sealed class RecipeVectorSearchTests
             }
 
             var admin = NpgsqlDataSource.Create(builder.ConnectionString);
-            await using (var enableExtension = admin.CreateCommand("CREATE EXTENSION IF NOT EXISTS vector"))
-            {
-                await enableExtension.ExecuteNonQueryAsync();
-            }
-
             var schema = $"recipe_vector_test_{Guid.NewGuid():N}";
             await using (var createSchema = admin.CreateCommand($"CREATE SCHEMA \"{schema}\""))
             {
@@ -372,8 +481,11 @@ public sealed class RecipeVectorSearchTests
             var fixture = new PostgresFixture(schema, dataSource, admin);
             try
             {
-                await using var db = fixture.CreateDbContext();
-                await db.Database.MigrateAsync();
+                if (migrate)
+                {
+                    await using var db = fixture.CreateDbContext();
+                    await db.Database.MigrateAsync();
+                }
                 return fixture;
             }
             catch

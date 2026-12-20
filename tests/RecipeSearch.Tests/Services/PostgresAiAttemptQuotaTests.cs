@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Pgvector.EntityFrameworkCore;
 using RecipeSearch.Api.Data;
+using RecipeSearch.Tests.Data;
 
 namespace RecipeSearch.Tests.Services;
 
@@ -17,6 +18,7 @@ public sealed class DisposablePostgresFactAttribute : FactAttribute
     }
 }
 
+[Collection("DisposablePostgres")]
 public class PostgresAiAttemptQuotaTests
 {
     [DisposablePostgresFact]

@@ -47,7 +47,7 @@ var app = builder.Build();
 await using (var scope = app.Services.CreateAsyncScope())
 {
     var dbContext = scope.ServiceProvider.GetRequiredService<RecipeDbContext>();
-    await dbContext.Database.MigrateAsync();
+    await StartupMigrations.ApplyAsync(dbContext);
 }
 
 app.UseSwagger();

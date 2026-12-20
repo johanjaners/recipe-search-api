@@ -17,17 +17,41 @@ internal static class BaselineRunner
     public static async Task RunAsync(
         string connectionString,
         IRecipeEmbeddingGenerator vectorGenerator,
-        int maxInputs)
+        int maxInputs,
+        int recipeCount)
     {
         const int warmups = 10;
         const int samples = 100;
         const int distractors = 2000;
 
+        var connectionSettings = new NpgsqlConnectionStringBuilder(connectionString);
+        if (connectionSettings.Host != "127.0.0.1" ||
+            connectionSettings.Database is not ("rs_baseline" or "recipe_search_test"))
+        {
+            throw new InvalidOperationException("The benchmark requires a disposable loopback baseline database.");
+        }
+
+        if (recipeCount < BaselineFixture.Recipes.Count || recipeCount > maxInputs ||
+            maxInputs > RecipeEmbeddingBackfill.MaximumInputsPerRun)
+        {
+            throw new ArgumentOutOfRangeException(nameof(recipeCount), "The vector corpus must contain every labeled recipe and fit the input budget.");
+        }
+
+        var fixtureIds = BaselineFixture.Recipes.Select(recipe => recipe.Id).ToHashSet(StringComparer.Ordinal);
+        if (BaselineFixture.Cases.SelectMany(item => item.RelevantIds).Any(id => !fixtureIds.Contains(id)))
+        {
+            throw new InvalidOperationException("Every relevant label must be present in the vector fixture.");
+        }
+
         await using (var extensionConnection = new NpgsqlConnection(connectionString))
         {
             await extensionConnection.OpenAsync();
-            await using var enableExtension = new NpgsqlCommand("CREATE EXTENSION IF NOT EXISTS vector", extensionConnection);
-            await enableExtension.ExecuteNonQueryAsync();
+            await using var checkExtension = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')", extensionConnection);
+            if (await checkExtension.ExecuteScalarAsync() is not true)
+            {
+                throw new InvalidOperationException("The disposable database must have the vector extension preinstalled.");
+            }
         }
 
         var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
@@ -70,11 +94,11 @@ internal static class BaselineRunner
         var vectorSearch = new RecipeVectorSearch(db, vectorGenerator);
         var backfill = await new RecipeEmbeddingBackfill(db, vectorGenerator)
             .RunAsync(
-                corpus.Take(maxInputs).ToArray(),
+                corpus.Take(recipeCount).ToArray(),
                 maxInputs,
                 batchSize: 32,
                 maxConcurrency: 4);
-        var targetCount = Math.Min(maxInputs, corpus.Length);
+        var targetCount = Math.Min(recipeCount, corpus.Length);
         if (backfill.EmbeddedRecipes != targetCount || backfill.ProviderInputs > maxInputs)
         {
             throw new InvalidOperationException("The vector fixture backfill exceeded its requested input limit.");
@@ -214,7 +238,9 @@ internal static class BaselineRunner
             {
                 generator = vectorGenerator.ModelId,
                 backfill,
-                note = "Synthetic hashing vectors validate exact pgvector plumbing; they are not Azure OpenAI embeddings."
+                note = vectorGenerator is SyntheticHashEmbeddingGenerator
+                    ? "Synthetic hashing vectors validate exact pgvector plumbing; they are not Azure OpenAI embeddings."
+                    : "Live Azure embeddings; model latency is excluded from retrieval timings."
             },
             modelLatency = "not measured; fixed preinterpreted queries",
             queryCount = BaselineFixture.Cases.Count,

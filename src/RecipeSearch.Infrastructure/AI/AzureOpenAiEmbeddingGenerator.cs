@@ -1,6 +1,7 @@
 using Azure.AI.OpenAI;
 using System.ClientModel;
 using System.ClientModel.Primitives;
+using OpenAI.Embeddings;
 
 namespace RecipeSearch.Infrastructure.AI;
 
@@ -33,9 +34,14 @@ public sealed class AzureOpenAiEmbeddingGenerator : IRecipeEmbeddingGenerator
             throw new ArgumentException("The embedding deployment and model identity are required.");
         }
 
-        if (dimensions is < 1 or > 2000)
+        var modelParts = modelId.Split(':', 2);
+        if (modelParts.Length != 2 || string.IsNullOrWhiteSpace(modelParts[1]) ||
+            modelParts[0] is not ("text-embedding-3-small" or "text-embedding-3-large") ||
+            dimensions != 1536)
         {
-            throw new ArgumentOutOfRangeException(nameof(dimensions), "Vector dimensions must be between 1 and 2000.");
+            throw new ArgumentException(
+                "Use text-embedding-3-small:<version> or text-embedding-3-large:<version> with 1536 dimensions.",
+                nameof(modelId));
         }
 
         _requestTimeout = requestTimeout ?? TimeSpan.FromSeconds(20);
@@ -75,7 +81,8 @@ public sealed class AzureOpenAiEmbeddingGenerator : IRecipeEmbeddingGenerator
 
         try
         {
-            var result = await _client.GenerateEmbeddingAsync(text, cancellationToken: deadline.Token)
+            var result = await _client.GenerateEmbeddingAsync(
+                    text, new EmbeddingGenerationOptions { Dimensions = Dimensions }, deadline.Token)
                 .WaitAsync(deadline.Token);
             return result.Value.ToFloats().ToArray();
         }

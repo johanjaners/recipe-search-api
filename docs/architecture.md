@@ -229,7 +229,7 @@ The application retrieves every recipe (`GetAllAsync`, ordered by ID) and ranks 
 
 **Compatibility and stored data**
 - Azure adapter reuses `Azure.AI.OpenAI` 2.1.0. EF uses `Pgvector.EntityFrameworkCore` 0.3.0 with Npgsql EF Core 10.0.4; restore resolved Npgsql 10.0.4.
-- Azure deployment, model/version identity, and vector dimensions are explicit. Searches reject incompatible stored model identities.
+- Azure deployment and model/version identity are explicit. The adapter accepts `text-embedding-3-small:<version>` or `text-embedding-3-large:<version>` and requests 1,536 dimensions. Deployment identity is supplied by the operator and cannot be verified without a live call.
 - Shared text formatting feeds 1,536-float vectors. `RecipeEmbeddings` stores each vector with its model identity and SHA-256 input hash; changed text or model identity requires re-embedding.
 - The embedding table uses `RecipeId` as its primary key and a cascading recipe foreign key. Migration does not rewrite existing recipe rows.
 
@@ -255,13 +255,13 @@ flowchart LR
 
 **Backfill and retrieval**
 - Backfill sorts fixture input, skips unchanged model/hash pairs, and commits batches transactionally. Limits: 2,016 recipe provider inputs per run including retries, batch size 64, concurrency 4, one retry for transient failures.
-- Caller cancellation propagates. Each backfill request has a 30-second deadline; Azure requests have a 20-second deadline and SDK retries are disabled. Failed batches are not committed; prior batches can be resumed. Failures do not log input text.
+- Caller cancellation propagates. Each backfill request has a 30-second deadline; Azure requests have a 20-second deadline and SDK retries are disabled. Provider timeouts and transient errors receive at most one retry within the input budget. Failed batch entities are detached so persisted state can be reread on retry; prior committed batches remain.
 - Exact retrieval orders by cosine distance, then recipe ID; it has no ANN index. Zero, non-finite, wrong-dimension, and incompatible-model vectors fail explicitly.
-- The live Azure option additionally makes one embedding request for each of the 12 benchmark queries. No live-model requests were made. Do not run it until the owner approves deployment, model/version, access, and a hard usage/spend budget.
+- The live Azure option reserves one retry per selected recipe, requires all labeled recipes, and additionally makes one embedding request for each of the 12 benchmark queries. No live-model requests were made. Do not run it until the owner approves deployment, model/version, access, and a hard usage/spend budget.
 
 **Migration and CI**
 - Migration `20261219231448_AddRecipeEmbeddings` creates the `vector` extension if needed and adds a separate table. Rollback drops only that table, leaving the database-wide extension installed.
-- Startup applies migrations. The extension must be owner-preinstalled or the migration identity must have permission to create it. In disposable `pgvector/pgvector:pg17` testing, the CI-style superuser succeeded and a non-superuser was denied. Hosted permissions were not checked; confirm the target approach with the database owner before deployment.
+- Startup applies migrations only through `20261212121859_AddAiAttemptQuota`; it does not apply or roll back the vector migration. Adding later automatic migrations requires revisiting this explicit boundary. The vector migration must be applied separately after owner approval, using an identity with permission to install the extension or after owner preinstallation. Hosted permissions were not checked.
 - PR CI reuses upstream `pgvector/pgvector:pg17`, pinned by digest. Its disposable `recipe_test` superuser is test-only, not a runtime-role recommendation. See the [search report](search-baseline.md) for measurements and verification detail.
 
 ## Deployment dependencies
