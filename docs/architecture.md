@@ -261,7 +261,7 @@ flowchart LR
 
 **Migration and CI**
 - Migration `20261219231448_AddRecipeEmbeddings` creates the `vector` extension if needed and adds a separate table. Rollback drops only that table, leaving the database-wide extension installed.
-- Startup applies migrations only through `20261212121859_AddAiAttemptQuota`; it does not apply or roll back the vector migration. Adding later automatic migrations requires revisiting this explicit boundary. The vector migration must be applied separately after owner approval, using an identity with permission to install the extension or after owner preinstallation. Hosted permissions were not checked.
+- Startup applies migrations only through `20261212121859_AddAiAttemptQuota`; it does not apply or roll back the vector migration. Adding later automatic migrations requires revisiting this explicit boundary. The vector migration must be applied separately after owner approval, using an identity with permission to install the extension or after owner preinstallation. On the hosted Neon PostgreSQL 18.7 databases (2026-12-20), pgvector 0.8.7 is a trusted extension. The inspected database owner role (a `neon_superuser` member) can apply the migration: it did so on a separate synthetic development database, and read-only checks show the same rights in production. Production still lacks the vector migration. The application runtime identity was not inspected, and startup does not need these rights.
 - PR CI reuses upstream `pgvector/pgvector:pg17`, pinned by digest. Its disposable `recipe_test` superuser is test-only, not a runtime-role recommendation. See the [search report](search-baseline.md) for measurements and verification detail.
 
 ## Deployment dependencies
