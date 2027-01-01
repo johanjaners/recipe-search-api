@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -182,6 +183,58 @@ public sealed class RecipeVectorSearchTests
         Assert.Empty(await candidates.FindCandidatesAsync(
             new InterpretedQuery { Ingredients = ["fish"], TranslatedQuery = "fish" }, 5));
         Assert.Equal(0, provider.Calls);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_ProviderFailure_FallsBackToLexical()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new FakeEmbeddingGenerator(ModelId, [1f, 0f], permanentFailureCall: 1);
+
+        Assert.Empty(await CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5));
+        Assert.Equal(1, provider.Calls);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_DeadlineExpiry_FallsBackToLexical()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new HangingEmbeddingGenerator(ModelId);
+        var elapsed = Stopwatch.StartNew();
+
+        Assert.Empty(await CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5));
+
+        Assert.True(provider.Started.Task.IsCompleted);
+        Assert.InRange(elapsed.Elapsed, FallbackRecipeVectorCandidateSearch.Deadline - TimeSpan.FromMilliseconds(100),
+            FallbackRecipeVectorCandidateSearch.Deadline + TimeSpan.FromSeconds(5));
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_CallerCancellation_Propagates()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new HangingEmbeddingGenerator(ModelId);
+        using var caller = new CancellationTokenSource();
+
+        var search = CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5, caller.Token);
+        await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await caller.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => search);
+    }
+
+    private static readonly InterpretedQuery FishQuery = new() { Ingredients = ["fish"], TranslatedQuery = "fish" };
+
+    private static async Task<RecipeDbContext> CreateHybridFixtureDbAsync(PostgresFixture fixture)
+    {
+        var db = fixture.CreateDbContext();
+        db.Recipes.AddRange(CreateRecipe("a", "Fish curry", "fish"), CreateRecipe("b", "Beef pie", "beef"));
+        db.RecipeEmbeddings.AddRange(Embedding("a", [1f, 0f]), Embedding("b", [0f, 1f]));
+        await db.SaveChangesAsync();
+        return db;
     }
 
     private static FallbackRecipeVectorCandidateSearch CreateCandidateSearch(
@@ -569,6 +622,20 @@ public sealed class RecipeVectorSearchTests
             Started.TrySetResult();
             await Release.Task.WaitAsync(cancellationToken);
             return Enumerable.Repeat(1f, Dimensions).ToArray();
+        }
+    }
+
+    private sealed class HangingEmbeddingGenerator(string modelId) : IRecipeEmbeddingGenerator
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ModelId { get; } = modelId;
+        public int Dimensions => RecipeEmbedding.Dimensions;
+
+        public async Task<float[]> GenerateAsync(string text, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new UnreachableException();
         }
     }
 
