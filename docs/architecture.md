@@ -43,7 +43,8 @@ flowchart LR
     subgraph Infra["AI infrastructure boundary"]
         AiInterpreter["AzureOpenAiQueryInterpretationService"]
         Chat["AzureChatClient<br/>15-second total deadline<br/>zero SDK retries"]
-        EmbeddingAdapter["AzureOpenAiEmbeddingGenerator<br/>benchmark opt-in"]
+        EmbeddingAdapter["AzureOpenAiEmbeddingGenerator<br/>benchmark or hybrid opt-in"]
+        QuotaEmbedding["QuotaGuardedEmbeddingGenerator<br/>hybrid query embeddings"]
         QuotaPort["IAiAttemptQuota"]
         Deterministic["DeterministicQueryInterpretationService"]
     end
@@ -70,6 +71,11 @@ flowchart LR
     Benchmark --> RecipeAdapter
     Benchmark -. "live mode only" .-> EmbeddingAdapter
     EmbeddingAdapter --> EmbedModel
+    Search -. "hybrid opt-in" .-> VectorCandidates["FallbackRecipeVectorCandidateSearch<br/>exact cosine, lexical fallback"]
+    VectorCandidates --> DbContext
+    VectorCandidates --> QuotaEmbedding
+    QuotaEmbedding --> QuotaPort
+    QuotaEmbedding --> EmbeddingAdapter
     Search --> Ranking
     Search --> Controller
 ```
@@ -120,13 +126,13 @@ The solution is split into four source projects plus tests (`src/` and `tests/`)
 ### API (`RecipeSearch.Api`)
 
 - Controller, request and response contracts, and request validation including bounded input. Blank ingredients are dropped and the language defaults to `en`.
-- Dependency injection selects the AI interpreter only when `AzureOpenAI:AllowAnonymousInterpretation` is true; otherwise it selects deterministic interpretation. Swagger, trusted forwarding, and a per-client fixed-window rate limit also belong here.
-- The EF Core `RecipeDbContext`, migrations, and `EfRecipeRepository`, which implements the Application's repository contract.
+- Dependency injection selects the AI interpreter only when `AzureOpenAI:AllowAnonymousInterpretation` is true; otherwise it selects deterministic interpretation. It registers hybrid vector candidates only when `AzureOpenAI:AllowAnonymousHybridRetrieval` is true. Swagger, trusted forwarding, and a per-client fixed-window rate limit also belong here.
+- The EF Core `RecipeDbContext`, migrations, and `EfRecipeRepository`, which implements the Application's repository contract. `FallbackRecipeVectorCandidateSearch` implements the optional vector-candidate contract.
 
 ### Application (`RecipeSearch.Application`)
 
-- Service contracts for interpretation, retrieval, ranking, and search.
-- `RecipeSearchService` orchestrates interpret, retrieve, and rank.
+- Service contracts for interpretation, retrieval, optional vector candidates, ranking, and search.
+- `RecipeSearchService` orchestrates interpret, retrieve, and rank. With vector candidates it applies `ReciprocalRankFusion`.
 - `RecipeRankingService` holds the scoring rules.
 
 ### Domain (`RecipeSearch.Domain`)
@@ -221,11 +227,11 @@ Matching is case-insensitive substring matching. The score is the sum of all mat
 
 The application retrieves every recipe (`GetAllAsync`, ordered by ID) and ranks them in C#. A PostgreSQL candidate filter was compared with this path using the same ranker; it returned the same ordered results from fewer candidates, but combined latency was mixed, so it remains benchmark-only. See the [search baseline](search-baseline.md) for measurements and limits.
 
-Exact pgvector retrieval is also benchmark-only and is not part of the HTTP request flow. Its embeddings, storage lifecycle, and retrieval behavior are documented in [semantic search](semantic-search.md).
+Exact pgvector retrieval is off in the HTTP request flow by default. When hybrid retrieval is enabled, it runs after lexical ranking, reserves the shared daily attempt quota for each query embedding, and returns lexical results on any failure. A live comparison on 24 synthetic recipes raised recall@5 from 14/17 to 17/17 but lowered precision. Embeddings, storage lifecycle, fusion, and fallback are documented in [semantic search](semantic-search.md#default-off-hybrid-retrieval).
 
 ## Current limitations
 
 - Retrieval loads the full recipe set before ranking.
-- The default API remains lexical and rule-based; the exact vector path has no live-model relevance evidence or production relevance claim.
+- The default API remains lexical and rule-based. Hybrid retrieval is measured only on a small synthetic fixture, fills results with vector neighbors, and has no production relevance claim.
 - Exclusions in a query are not enforced.
 - Azure OpenAI interpretation is opt-in for the unauthenticated runtime; deterministic interpretation is used when it is off or unavailable.

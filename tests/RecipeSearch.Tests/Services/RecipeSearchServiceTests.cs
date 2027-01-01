@@ -138,4 +138,87 @@ public class RecipeSearchServiceTests
             x => x.Rank(recipes, interpretedQuery, 3),
             Times.Once);
     }
+
+    [Fact]
+    public async Task SearchAsync_WithVectorCandidates_FusesRanksAndKeepsLexicalScores()
+    {
+        var fish = new Recipe { Id = "fish", Name = "Fish Curry" };
+        var beef = new Recipe { Id = "beef", Name = "Beef Tacos" };
+        var minced = new Recipe { Id = "minced", Name = "Minced Meat Pie" };
+        var (service, _) = CreateHybridService(
+            [new() { Recipe = fish, Score = 8 }, new() { Recipe = beef, Score = 4 }],
+            [minced, beef]);
+
+        var (_, results) = await service.SearchAsync(new RecipeSearchQuery { Top = 3 });
+
+        Assert.Equal(["beef", "fish", "minced"], results.Select(result => result.Recipe.Id));
+        Assert.Equal([4, 8, 0], results.Select(result => result.Score));
+    }
+
+    [Fact]
+    public async Task SearchAsync_VectorCandidateBelowLexicalTop_KeepsLexicalScoreWithoutJoiningShortlist()
+    {
+        var recipes = new List<Recipe>
+        {
+            new() { Id = "a", Name = "Beef Stew", Ingredients = ["beef"] },
+            new() { Id = "b", Name = "Beef Tacos", Ingredients = ["beef"] },
+            new() { Id = "c", Name = "Chili", Ingredients = ["beef"] },
+            new() { Id = "d", Name = "Lasagna", Ingredients = ["ground beef"] },
+            new() { Id = "e", Name = "Pancakes", Ingredients = ["flour"] }
+        };
+        var interpretation = new Mock<IQueryInterpretationService>();
+        interpretation.Setup(x => x.InterpretAsync(It.IsAny<RecipeSearchQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new InterpretedQuery { Ingredients = ["beef"] });
+        var repository = new Mock<IRecipeRepository>();
+        repository.Setup(x => x.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(recipes);
+        var vectorSearch = new Mock<IRecipeVectorCandidateSearch>();
+        vectorSearch.Setup(x => x.FindCandidatesAsync(
+                It.IsAny<InterpretedQuery>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([recipes[3], recipes[4]]);
+        var service = new RecipeSearchService(
+            repository.Object, interpretation.Object, new RecipeRankingService(), vectorSearch.Object);
+
+        var (_, results) = await service.SearchAsync(new RecipeSearchQuery { Top = 3 });
+
+        // Lexical top 3 is a, b, c; d ranks fourth lexically (score 4) and enters through vector rank 1.
+        // Had d joined the lexical shortlist, its fused score would exceed a's.
+        Assert.Equal(["a", "d", "b"], results.Select(result => result.Recipe.Id));
+        Assert.Equal([8, 4, 8], results.Select(result => result.Score));
+    }
+
+    [Fact]
+    public async Task SearchAsync_WithoutVectorCandidates_ReturnsLexicalResultsUnchanged()
+    {
+        var lexical = new List<RankedRecipeResult>
+        {
+            new() { Recipe = new Recipe { Id = "b" }, Score = 8 },
+            new() { Recipe = new Recipe { Id = "a" }, Score = 8 }
+        };
+        var (service, vectorSearch) = CreateHybridService(lexical, []);
+
+        var (_, results) = await service.SearchAsync(new RecipeSearchQuery { Top = 20 });
+
+        Assert.Same(lexical, results);
+        vectorSearch.Verify(x => x.FindCandidatesAsync(
+            It.IsAny<InterpretedQuery>(), RecipeSearchService.MaxVectorCandidates, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private static (RecipeSearchService Service, Mock<IRecipeVectorCandidateSearch> VectorSearch) CreateHybridService(
+        List<RankedRecipeResult> lexical, IReadOnlyList<Recipe> vector)
+    {
+        var interpretation = new Mock<IQueryInterpretationService>();
+        interpretation.Setup(x => x.InterpretAsync(It.IsAny<RecipeSearchQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new InterpretedQuery());
+        var repository = new Mock<IRecipeRepository>();
+        repository.Setup(x => x.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var ranking = new Mock<IRecipeRankingService>();
+        ranking.Setup(x => x.Rank(It.IsAny<IReadOnlyList<Recipe>>(), It.IsAny<InterpretedQuery>(), It.IsAny<int>()))
+            .Returns(lexical);
+        var vectorSearch = new Mock<IRecipeVectorCandidateSearch>();
+        vectorSearch.Setup(x => x.FindCandidatesAsync(
+                It.IsAny<InterpretedQuery>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(vector);
+        return (new RecipeSearchService(repository.Object, interpretation.Object, ranking.Object, vectorSearch.Object),
+            vectorSearch);
+    }
 }

@@ -15,7 +15,8 @@ flowchart LR
 - **Azure App Service** hosts the API. A push to `main` builds, publishes, and deploys it with [`main_recipe-search-api.yml`](../.github/workflows/main_recipe-search-api.yml).
 - **PostgreSQL** stores recipes and shared AI-attempt quota state. The API reads `ConnectionStrings:DefaultConnection` and fails startup if it is missing.
 - **Azure OpenAI** chat interpretation requires `AzureOpenAI:Endpoint`, `AzureOpenAI:ApiKey`, and `AzureOpenAI:DeploymentName`. Anonymous use remains opt-in.
-- The internal live-embedding benchmark additionally requires `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` and `AZURE_OPENAI_EMBEDDING_MODEL_ID`, explicit CLI confirmation, and a loopback disposable database. See [semantic search](semantic-search.md).
+- **Hybrid retrieval** is off by default. Enabling `AzureOpenAI:AllowAnonymousHybridRetrieval` also requires `AzureOpenAI:EmbeddingDeploymentName` and `AzureOpenAI:EmbeddingModelId`, the approved vector migration, and stored embeddings from the same deployment; otherwise searches fall back to lexical results. No hosted environment enables it. See [semantic search](semantic-search.md#default-off-hybrid-retrieval).
+- The internal live-embedding benchmark additionally requires `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` and `AZURE_OPENAI_EMBEDDING_MODEL_ID`, explicit approval and CLI confirmation, and a loopback disposable database. It can reuse the API's local Azure user secrets and does not change hosting or migration requirements. See [semantic search](semantic-search.md#bounded-live-comparison).
 - Pull requests to `main` run a Release build and test through [`pr-validation.yml`](../.github/workflows/pr-validation.yml).
 
 ## Environments
@@ -24,7 +25,7 @@ flowchart LR
 | --- | --- |
 | Local and pull-request checks | Use disposable PostgreSQL and synthetic fixtures for correctness, migration checks, and comparisons. Do not use production data for tests. |
 | Development and preview | The separate development database is persistent and contains synthetic data; preview branches are not currently configured. For migration validation, use a temporary branch, set an expiration, and remove it after the check. |
-| Production | Uses separate connection settings and a restricted runtime identity for application data access. Schema changes follow a reviewed release path; do not treat startup as approval to apply benchmark-only schema. |
+| Production | Uses separate connection settings and a restricted runtime identity for application data access. Schema changes follow a reviewed release path; do not treat startup as approval to apply the vector schema. |
 
 ## Migrations
 

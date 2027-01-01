@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Npgsql;
 using Pgvector;
 using Pgvector.EntityFrameworkCore;
@@ -144,6 +147,100 @@ public sealed class RecipeVectorSearchTests
         }));
         Assert.Equal(1, generator.Calls);
     }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_ShareTheDailyQuota_AndFallBackWithoutAnotherProviderCall()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = fixture.CreateDbContext();
+        db.Recipes.AddRange(CreateRecipe("a", "Fish curry", "fish"), CreateRecipe("b", "Beef pie", "beef"));
+        db.RecipeEmbeddings.AddRange(Embedding("a", [1f, 0f]), Embedding("b", [0f, 1f]));
+        await db.SaveChangesAsync();
+        var quota = new PostgresAiAttemptQuota(fixture.DataSource, 2);
+        Assert.True(await quota.TryAcquireAsync(CancellationToken.None));
+        var provider = new FakeEmbeddingGenerator(ModelId, [1f, 0f]);
+        var candidates = CreateCandidateSearch(db, new QuotaGuardedEmbeddingGenerator(provider, quota));
+        var query = new InterpretedQuery { Ingredients = ["fish"], TranslatedQuery = "fish" };
+
+        Assert.Equal(["a", "b"], (await candidates.FindCandidatesAsync(query, 5)).Select(recipe => recipe.Id));
+        Assert.Empty(await candidates.FindCandidatesAsync(query, 5));
+
+        Assert.Equal(1, provider.Calls);
+        await using var attempts = fixture.DataSource.CreateCommand("""SELECT "Attempts" FROM "AiAttemptQuotas" WHERE "Id" = 1""");
+        Assert.Equal(2, (int)(await attempts.ExecuteScalarAsync())!);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_WithoutTheVectorTable_FallBackBeforeQuotaOrProvider()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync(migrate: false);
+        await using var db = fixture.CreateDbContext();
+        await StartupMigrations.ApplyAsync(db);
+        var quota = new Mock<IAiAttemptQuota>(MockBehavior.Strict);
+        var provider = new FakeEmbeddingGenerator(ModelId, [1f, 0f]);
+        var candidates = CreateCandidateSearch(db, new QuotaGuardedEmbeddingGenerator(provider, quota.Object));
+
+        Assert.Empty(await candidates.FindCandidatesAsync(
+            new InterpretedQuery { Ingredients = ["fish"], TranslatedQuery = "fish" }, 5));
+        Assert.Equal(0, provider.Calls);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_ProviderFailure_FallsBackToLexical()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new FakeEmbeddingGenerator(ModelId, [1f, 0f], permanentFailureCall: 1);
+
+        Assert.Empty(await CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5));
+        Assert.Equal(1, provider.Calls);
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_DeadlineExpiry_FallsBackToLexical()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new HangingEmbeddingGenerator(ModelId);
+        var elapsed = Stopwatch.StartNew();
+
+        Assert.Empty(await CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5));
+
+        Assert.True(provider.Started.Task.IsCompleted);
+        Assert.InRange(elapsed.Elapsed, FallbackRecipeVectorCandidateSearch.Deadline - TimeSpan.FromMilliseconds(100),
+            FallbackRecipeVectorCandidateSearch.Deadline + TimeSpan.FromSeconds(5));
+    }
+
+    [DisposablePgvectorFact]
+    public async Task HybridCandidates_CallerCancellation_Propagates()
+    {
+        await using var fixture = await PostgresFixture.CreateAsync();
+        await using var db = await CreateHybridFixtureDbAsync(fixture);
+        var provider = new HangingEmbeddingGenerator(ModelId);
+        using var caller = new CancellationTokenSource();
+
+        var search = CreateCandidateSearch(db, provider).FindCandidatesAsync(FishQuery, 5, caller.Token);
+        await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await caller.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => search);
+    }
+
+    private static readonly InterpretedQuery FishQuery = new() { Ingredients = ["fish"], TranslatedQuery = "fish" };
+
+    private static async Task<RecipeDbContext> CreateHybridFixtureDbAsync(PostgresFixture fixture)
+    {
+        var db = fixture.CreateDbContext();
+        db.Recipes.AddRange(CreateRecipe("a", "Fish curry", "fish"), CreateRecipe("b", "Beef pie", "beef"));
+        db.RecipeEmbeddings.AddRange(Embedding("a", [1f, 0f]), Embedding("b", [0f, 1f]));
+        await db.SaveChangesAsync();
+        return db;
+    }
+
+    private static FallbackRecipeVectorCandidateSearch CreateCandidateSearch(
+        RecipeDbContext db, IRecipeEmbeddingGenerator generator) =>
+        new(db, new RecipeVectorSearch(db, generator), generator,
+            NullLogger<FallbackRecipeVectorCandidateSearch>.Instance);
 
     [DisposablePgvectorFact]
     public async Task Backfill_IsBoundedRetryableAndIdempotent()
@@ -405,14 +502,14 @@ public sealed class RecipeVectorSearchTests
         Assert.Equal(1536, generator.Dimensions);
     }
 
-    [Fact]
-    public async Task Benchmark_RejectsUnsafeDatabaseAndIncompleteLabelsBeforeProviderCalls()
+    [Theory]
+    [InlineData("Host=example.com;Database=rs_baseline;Username=test")]
+    [InlineData("Host=127.0.0.1;Database=unexpected_database;Username=test")]
+    public async Task Benchmark_RejectsUnsafeDatabaseBeforeProviderCalls(string connectionString)
     {
         var generator = new FakeEmbeddingGenerator(ModelId, [1f, 2f]);
         await Assert.ThrowsAsync<InvalidOperationException>(() => BaselineRunner.RunAsync(
-            "Host=example.com;Database=rs_baseline;Username=test", generator, 32, 16));
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => BaselineRunner.RunAsync(
-            "Host=127.0.0.1;Database=rs_baseline;Username=test", generator, 32, 15));
+            connectionString, generator, compareSemantic: true));
         Assert.Equal(0, generator.Calls);
     }
 
@@ -424,10 +521,7 @@ public sealed class RecipeVectorSearchTests
             ?? throw new InvalidOperationException("RECIPE_TEST_POSTGRES is required for pgvector integration tests.");
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => BaselineRunner.RunAsync(
-            connectionString,
-            generator,
-            RecipeEmbeddingBackfill.MaximumInputsPerRun,
-            RecipeEmbeddingBackfill.MaximumInputsPerRun));
+            connectionString, generator, compareSemantic: true));
 
         Assert.Equal(1, generator.Calls);
         Assert.Equal(RecipeEmbeddingText.ForQuery(BaselineFixture.Cases[0].Query), generator.Inputs.Single());
@@ -531,6 +625,20 @@ public sealed class RecipeVectorSearchTests
         }
     }
 
+    private sealed class HangingEmbeddingGenerator(string modelId) : IRecipeEmbeddingGenerator
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ModelId { get; } = modelId;
+        public int Dimensions => RecipeEmbedding.Dimensions;
+
+        public async Task<float[]> GenerateAsync(string text, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new UnreachableException();
+        }
+    }
+
     private sealed class SlowEmbeddingGenerator : IRecipeEmbeddingGenerator
     {
         private int _calls;
@@ -601,6 +709,8 @@ public sealed class RecipeVectorSearchTests
                 throw;
             }
         }
+
+        public NpgsqlDataSource DataSource => _dataSource;
 
         public RecipeDbContext CreateDbContext()
         {

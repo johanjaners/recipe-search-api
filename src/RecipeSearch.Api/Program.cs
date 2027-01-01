@@ -40,6 +40,7 @@ builder.Services.AddRequestControls(builder.Configuration);
 
 builder.Services.AddAzureOpenAI(builder.Configuration);
 builder.Services.AddApplicationServices(builder.Configuration);
+builder.Services.AddHybridRetrieval(builder.Configuration);
 builder.Services.AddScoped<IRecipeRepository, EfRecipeRepository>();
 
 var app = builder.Build();

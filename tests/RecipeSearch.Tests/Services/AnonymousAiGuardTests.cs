@@ -66,4 +66,30 @@ public class AnonymousAiGuardTests
 
         Assert.Equal(1, chat.Calls);
     }
+
+    [Fact]
+    public void HybridRetrieval_ByDefault_RegistersNoEmbeddingPath()
+    {
+        var services = new ServiceCollection();
+        services.AddHybridRetrieval(new ConfigurationBuilder().Build());
+
+        Assert.DoesNotContain(services, service =>
+            service.ServiceType == typeof(IRecipeVectorCandidateSearch) ||
+            service.ServiceType == typeof(IRecipeEmbeddingGenerator));
+    }
+
+    [Fact]
+    public void HybridRetrieval_WhenEnabledWithoutEmbeddingSettings_FailsAtStartup()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["AzureOpenAI:AllowAnonymousHybridRetrieval"] = "true",
+            ["AzureOpenAI:Endpoint"] = "https://example.invalid",
+            ["AzureOpenAI:ApiKey"] = "synthetic-key"
+        }).Build();
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            new ServiceCollection().AddHybridRetrieval(configuration));
+        Assert.Equal("Missing AzureOpenAI:EmbeddingDeploymentName", error.Message);
+    }
 }
