@@ -233,6 +233,42 @@ One approved run on 2027-01-01 used the same fixture, machine, and pinned Postgr
 | Exact cosine, Azure embeddings | 17/17 | 12/12 | 60 / 43 | 2.86-6.54 | 4.12-12.55 |
 | Hybrid retrieval + ranking + fusion | 17/17 | 12/12 | 60 / 43 | 4.05-8.91 | 5.91-16.17 |
 
+Ordered top-5 IDs by case (lexical ranking can return fewer than five):
+
+| Case | Relevant | Lexical | Exact cosine | Hybrid |
+| --- | --- | --- | --- | --- |
+| exact | 001, 002 | 001, 002, 003 | 002, 001, 003, 011, 010 | 001, 002, 003, 011, 010 |
+| partial | 001, 006 | 001, 006 | 006, 001, 003, 004, 005 | 001, 006, 003, 004, 005 |
+| translated | 001, 003 | 001, 002, 003 | 001, 003, 002, 004, 011 | 001, 002, 003, 004, 011 |
+| hard-exclusion | 001, 002 | 001, 002, 003 | 002, 001, 003, 011, 010 | 001, 002, 003, 011, 010 |
+| sv-salmon-dill | 010, 011 | 010, 011 | 011, 010, 002, 001, 016 | 010, 011, 002, 001, 016 |
+| sv-pancakes | 008 | 008 | 008, 007, 009, 010, 015 | 008, 007, 009, 010, 015 |
+| sv-meatballs-cream | 007 | 011, 007 | 007, 015, 010, 009, 011 | 007, 011, 015, 010, 009 |
+| synonym-minced-meat | 007 | 012 | 012, 007, 004, d00007, 005 | 012, 007, 004, d00007, 005 |
+| synonym-mushroom-soup | 015 | 013, 005 | 005, 013, 015, d00002, d00000 | 005, 013, 015, d00002, d00000 |
+| synonym-garbanzo | 016 | - | 016, 003, 004, d00007, d00005 | 016, 003, 004, d00007, d00005 |
+| exact-lingonberries | 014 | 014 | 014, 010, 015, 009, 007 | 014, 010, 015, 009, 007 |
+| exact-parmesan | 013 | 013 | 013, 002, 011, 003, d00007 | 013, 002, 011, 003, d00007 |
+
+Missed and non-relevant IDs by case. Exact cosine and hybrid missed no labeled ID, and returned the same non-relevant IDs for each case; only the order differs for `sv-meatballs-cream`.
+
+| Case | Lexical missed | Lexical non-relevant | Exact cosine and hybrid non-relevant |
+| --- | --- | --- | --- |
+| exact | - | 003 | 003, 011, 010 |
+| partial | - | - | 003, 004, 005 |
+| translated | - | 002 | 002, 004, 011 |
+| hard-exclusion | - | 003 | 003, 011, 010 |
+| sv-salmon-dill | - | - | 002, 001, 016 |
+| sv-pancakes | - | - | 007, 009, 010, 015 |
+| sv-meatballs-cream | - | 011 | 015, 010, 009, 011 (hybrid: 011, 015, 010, 009) |
+| synonym-minced-meat | 007 | 012 | 012, 004, d00007, 005 |
+| synonym-mushroom-soup | 015 | 013, 005 | 005, 013, d00002, d00000 |
+| synonym-garbanzo | 016 | - | 003, 004, d00007, d00005 |
+| exact-lingonberries | - | - | 010, 015, 009, 007 |
+| exact-parmesan | - | - | 002, 011, 003, d00007 |
+
+IDs starting with `d` are synthetic distractor recipes.
+
 - **Relevance:** exact cosine and RRF found every labeled ID, including `007` for `ground beef`, `015` for `mushroom soup`, and `016` for `garbanzo beans`. Lexical ranking missed all three. No query lost recall@5 under hybrid retrieval.
 - **Precision:** vector search always fills five slots, so the hybrid results include neighbors with no lexical match. Across the 12 queries, lexical ranking returned 21 results with 7 non-relevant; hybrid retrieval returned 60 with 43 non-relevant.
 - **Exclusions:** each strategy returned `003` (peanuts) for the hard-exclusion case. Hybrid retrieval adds no exclusion violation beyond the lexical result, but no strategy enforces exclusions.
