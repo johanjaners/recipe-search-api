@@ -200,7 +200,7 @@ The synthetic path found 14 of 17 labeled IDs in the top five (9 of 12 queries h
 
 The original report included both lexical and vector corpus sizes and flagged differing populations. The bounded comparison below uses the same population for every strategy.
 
-## Bounded semantic comparison
+## RS-03C — Bounded semantic comparison
 
 Use the [disposable PostgreSQL setup](#reproduce) and add `-- --compare-semantic` to the benchmark invocation for an offline check. Use the same flags with the [approved live mode](semantic-search.md#bounded-live-comparison) when authorized. The no-argument benchmark remains the 2,016-recipe historical reference.
 
