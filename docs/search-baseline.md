@@ -198,7 +198,48 @@ This adds an internal exact cosine path and a repeatable synthetic-vector fixtur
 
 The synthetic path found 14 of 17 labeled IDs in the top five (9 of 12 queries had full recall), like the lexical baseline on this fixture; the tie does not indicate equivalent semantic retrieval. The hard-exclusion query still returned recipe 003. Exclusions remain evaluation labels only. The measured retrieval p50 range was 23.3–37.6 ms and p95 range 37.8–94.4 ms on this shared machine; these are a local exact-scan plumbing result, not a production performance claim.
 
-The report includes both lexical and vector corpus sizes and marks a differing population as a cross-corpus comparison; relevance and retrieval latency from those populations are not directly comparable.
+The original report included both lexical and vector corpus sizes and flagged differing populations. The bounded comparison below uses the same population for every strategy.
+
+## Bounded semantic comparison
+
+Use the [disposable PostgreSQL setup](#reproduce) and add `-- --compare-semantic` to the benchmark invocation for an offline check. Use the same flags with the [approved live mode](semantic-search.md#bounded-live-comparison) when authorized. The no-argument benchmark remains the 2,016-recipe historical reference.
+
+- **Fixture:** all 12 preinterpreted cases and the same 24 synthetic recipe rows for each strategy: the 16 original recipes and the first eight vegetable distractors. Both rankers use the same IDs and relevance/exclusion labels, established before the comparison.
+- **Strategies:** full-corpus lexical C# ranking, exact cosine top five, and equal-weight RRF of the two top-five lists. The SQL-filtered lexical result is still checked against the full lexical path.
+- **Report:** ordered top IDs, recall@5, misses, non-relevant IDs, labeled ingredient exclusion violations, and candidate counts. The vector candidate count describes the rows available for the exact scan; the fusion count is the distinct union of the two shortlists.
+- **Timing:** 10 warmups and 100 sequential samples per case, with rotating path order. The vector time includes model-ID validation and the cosine query, not embedding. Combined hybrid time covers both retrievals, C# lexical ranking, and fusion on the same open connection. In live mode, query embedding latency is measured separately from immediately before the SDK call until the vector is returned, excluding pacing; backfill elapsed time includes pacing, retries, and writes. None of these timings measure a public HTTP request or cold-cache behavior.
+
+This small, synthetic comparison does not establish production-scale performance or allergy safety. Query interpretation is fixed; the labeled hard exclusion is not passed to the rankers as a filter. Synthetic hash vectors exercise the comparison but cannot determine whether to enable hybrid retrieval.
+
+### Offline verification
+
+One run on 2027-01-01 used .NET 10.0.8, Windows 10.0.26300 with eight logical processors, and the pinned Docker PostgreSQL 17.12 image above. Latency columns show the range of per-query warm percentiles in milliseconds, not a pooled percentile.
+
+| Strategy | Relevant IDs in top 5 | Queries with full recall@5 | p50 range (ms) | p95 range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Lexical retrieval + ranking | 14/17 | 9/12 | 1.71-2.71 | 2.28-5.28 |
+| Exact cosine, synthetic hash vectors | 15/17 | 10/12 | 3.89-6.56 | 5.25-10.88 |
+| Hybrid retrieval + ranking + fusion, synthetic hash vectors | 15/17 | 10/12 | 5.64-9.03 | 7.37-18.92 |
+
+Both vector-backed strategies recovered `015` for `mushroom soup`, but missed the labeled results for `ground beef` and `garbanzo beans`. With no lexical match and identical synthetic-vector distances for `garbanzo beans`, the hybrid top five were the first five IDs, none relevant. All three strategies returned `003` (peanuts) for the hard-exclusion case. These results verify the reporting and illustrate the limits of rank fusion; they do not measure language-model relevance or embedding latency.
+
+### Live Azure comparison
+
+One approved run on 2027-01-01 used the same fixture, machine, and pinned PostgreSQL 17.12 image. It embedded the 24 recipes and 12 queries with the Azure OpenAI `text-embedding-3-large` deployment (model version 1, 1,536 dimensions, Global Standard). Latency columns use the same per-query ranges as above.
+
+| Strategy | Relevant IDs in top 5 | Queries with full recall@5 | Results returned / non-relevant | p50 range (ms) | p95 range (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lexical retrieval + ranking | 14/17 | 9/12 | 21 / 7 | 1.21-2.82 | 2.02-4.94 |
+| Exact cosine, Azure embeddings | 17/17 | 12/12 | 60 / 43 | 2.86-6.54 | 4.12-12.55 |
+| Hybrid retrieval + ranking + fusion | 17/17 | 12/12 | 60 / 43 | 4.05-8.91 | 5.91-16.17 |
+
+- **Relevance:** exact cosine and RRF found every labeled ID, including `007` for `ground beef`, `015` for `mushroom soup`, and `016` for `garbanzo beans`. Lexical ranking missed all three. No query lost recall@5 under hybrid retrieval.
+- **Precision:** vector search always fills five slots, so the hybrid results include neighbors with no lexical match. Across the 12 queries, lexical ranking returned 21 results with 7 non-relevant; hybrid retrieval returned 60 with 43 non-relevant.
+- **Exclusions:** each strategy returned `003` (peanuts) for the hard-exclusion case. Hybrid retrieval adds no exclusion violation beyond the lexical result, but no strategy enforces exclusions.
+- **Model latency:** query embedding took 156-668 ms per query; p50 188 ms and p95 668 ms, with the highest value on the first query. The measurement starts immediately before the SDK call and stops when the vector returns. The bounded backfill of 24 recipes took 30.3 s, mostly the 1.25 s request spacing.
+- **Usage:** 36 of the approved 60 provider attempts, with no retries, and 958 UTF-8 bytes submitted. Byte count is an upper bound for the 7,680-token allowance; billed tokens were not read from the provider. At US$0.13 per million input tokens, that bound is below US$0.0002.
+
+**Decision:** the predeclared gate passed. RRF recovered previously missed synonym IDs, raised recall@5 from 14/17 to 17/17, reduced no query's recall, and added no exclusion violation. The API therefore includes [default-off hybrid retrieval](semantic-search.md#default-off-hybrid-retrieval). Enabling it by default is not justified yet: the gain comes from 24 rows and 12 queries, precision falls because vector neighbors fill every slot, and exclusions are not enforced.
 
 ## Compare a later retrieval change
 

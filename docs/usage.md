@@ -5,7 +5,7 @@ Full setup, configuration, tests, and request examples for Recipe Search. See th
 ## Prerequisites
 
 - .NET 10 SDK
-- A PostgreSQL database. API startup applies migrations through the quota migration; the benchmark-only vector migration requires separate approval and application (see [deployment migrations](deployment.md#migrations)).
+- A PostgreSQL database. API startup applies migrations through the quota migration; the vector migration used by the benchmark and optional hybrid retrieval requires separate approval and application (see [deployment migrations](deployment.md#migrations)).
 - An Azure OpenAI chat deployment, only when AI interpretation is enabled.
 - Docker, only for the optional disposable database tests and [search benchmark](search-baseline.md).
 
@@ -28,6 +28,8 @@ dotnet user-secrets set "AzureOpenAI:DeploymentName" "<deployment-name>" --proje
 | `AzureOpenAI:DeploymentName` | Chat model deployment name |
 | `AzureOpenAI:AllowAnonymousInterpretation` | `false` by default; `true` enables anonymous AI subject to the controls below |
 | `AzureOpenAI:DailyAttemptLimit` | Shared daily AI attempt limit, 1–100; defaults to 100 |
+| `AzureOpenAI:AllowAnonymousHybridRetrieval` | `false` by default; `true` adds query embeddings and [hybrid retrieval](semantic-search.md#default-off-hybrid-retrieval) |
+| `AzureOpenAI:EmbeddingDeploymentName`, `AzureOpenAI:EmbeddingModelId` | Embedding deployment and versioned model, for example `text-embedding-3-large:1`; required only for hybrid retrieval |
 | `ReverseProxy:KnownProxies:0`, etc. | Optional trusted proxy IP addresses used to read `X-Forwarded-For` |
 
 Environment variables work too, for example `AzureOpenAI__ApiKey` or `ConnectionStrings__DefaultConnection`. Never commit these values.
@@ -43,6 +45,7 @@ The migrations create the schema but do not load recipes. Add recipe rows to the
 | Anonymous AI | `AzureOpenAI__AllowAnonymousInterpretation`, default `false` | Deterministic search terms when off |
 | Daily AI attempts | `AzureOpenAI__DailyAttemptLimit`, 1-100, default 100, shared per database | Deterministic search terms when exhausted |
 | Model call | 15-second deadline for quota and model, 150 output tokens, no retries | Deterministic search terms on failure or timeout |
+| Hybrid retrieval | `AzureOpenAI__AllowAnonymousHybridRetrieval`, default `false`; one quota attempt per query embedding, 5-second deadline, no retries | Lexical results when off, exhausted, failing, or without stored vectors |
 
 - Set the same `DailyAttemptLimit` on all instances.
 - Forwarded client addresses are ignored by default. To trust `X-Forwarded-For`, set the exact proxy IPs as `ReverseProxy__KnownProxies__0`, `__1`, etc. One forwarding hop is accepted. `ForwardedHeaders_Enabled=true` is rejected at startup.

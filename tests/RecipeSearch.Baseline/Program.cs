@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using RecipeSearch.Baseline;
 using RecipeSearch.Infrastructure.AI;
@@ -9,9 +10,6 @@ if (string.IsNullOrWhiteSpace(connectionString))
     throw new InvalidOperationException("Set RS_BASELINE_CONNECTION to a disposable PostgreSQL database.");
 }
 
-IRecipeEmbeddingGenerator generator = new SyntheticHashEmbeddingGenerator();
-var maxInputs = RecipeEmbeddingBackfill.MaximumInputsPerRun;
-var recipeCount = maxInputs;
 var connection = new NpgsqlConnectionStringBuilder(connectionString);
 if (connection.Host != "127.0.0.1" ||
     connection.Database is not ("rs_baseline" or "recipe_search_test"))
@@ -20,35 +18,46 @@ if (connection.Host != "127.0.0.1" ||
         "The benchmark requires a disposable loopback baseline database.");
 }
 
-if (args.Length > 0)
+var (compareSemantic, live) = args switch
 {
-    if (args.Length != 4 ||
-        args[0] != "--live-azure" ||
-        args[1] != "--confirm-live-model-spend" ||
-        args[2] != "--max-inputs" ||
-        !int.TryParse(args[3], out maxInputs))
+    [] => (false, false),
+    ["--compare-semantic"] => (true, false),
+    ["--compare-semantic", "--live-azure", "--confirm-live-model-spend"] => (true, true),
+    _ => throw new ArgumentException(
+        "Use no arguments for the historical baseline, --compare-semantic for the offline comparison, " +
+        "or --compare-semantic --live-azure --confirm-live-model-spend for the explicitly approved live comparison.")
+};
+
+IRecipeEmbeddingGenerator generator = new SyntheticHashEmbeddingGenerator();
+if (live)
+{
+    var endpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
+    var apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY");
+    if (endpoint is null && apiKey is null)
     {
-        throw new ArgumentException(
-            "Live embeddings require --live-azure --confirm-live-model-spend --max-inputs <32..2016>.");
+        var secrets = new ConfigurationBuilder().AddUserSecrets<RecipeDbContext>(optional: true).Build();
+        endpoint = secrets["AzureOpenAI:Endpoint"];
+        apiKey = secrets["AzureOpenAI:ApiKey"];
+    }
+    else if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(apiKey))
+    {
+        throw new InvalidOperationException("Set both AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY, or use the existing API user secrets.");
     }
 
-    if (maxInputs is < 32 or > RecipeEmbeddingBackfill.MaximumInputsPerRun)
-    {
-        throw new ArgumentOutOfRangeException(nameof(maxInputs));
-    }
-
-    recipeCount = maxInputs / 2;
-    generator = new AzureOpenAiEmbeddingGenerator(
-        RequiredEnvironmentVariable("AZURE_OPENAI_ENDPOINT"),
-        RequiredEnvironmentVariable("AZURE_OPENAI_API_KEY"),
+    generator = new LiveEvaluationEmbeddingGenerator(new AzureOpenAiEmbeddingGenerator(
+        RequireSetting(endpoint, "AzureOpenAI:Endpoint in the API user secrets"),
+        RequireSetting(apiKey, "AzureOpenAI:ApiKey in the API user secrets"),
         RequiredEnvironmentVariable("AZURE_OPENAI_EMBEDDING_DEPLOYMENT"),
         RequiredEnvironmentVariable("AZURE_OPENAI_EMBEDDING_MODEL_ID"),
-        RecipeSearch.Api.Data.RecipeEmbedding.Dimensions);
+        RecipeEmbedding.Dimensions));
 }
 
-await BaselineRunner.RunAsync(connectionString, generator, maxInputs, recipeCount);
+await BaselineRunner.RunAsync(connectionString, generator, compareSemantic);
 
 static string RequiredEnvironmentVariable(string name) =>
-    Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
+    RequireSetting(Environment.GetEnvironmentVariable(name), name);
+
+static string RequireSetting(string? value, string name) =>
+    !string.IsNullOrWhiteSpace(value)
         ? value
-        : throw new InvalidOperationException($"Set {name} before the explicitly approved live embedding run.");
+        : throw new InvalidOperationException($"Configure {name} before the explicitly approved live embedding run.");
