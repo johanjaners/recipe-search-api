@@ -5,7 +5,7 @@ Full setup, configuration, tests, and request examples for Recipe Search. See th
 ## Prerequisites
 
 - .NET 10 SDK
-- A PostgreSQL database. API startup applies migrations through the quota migration; the benchmark-only vector migration requires separate approval and application.
+- A PostgreSQL database. API startup applies migrations through the quota migration; the benchmark-only vector migration requires separate approval and application (see [deployment migrations](deployment.md#migrations)).
 - An Azure OpenAI chat deployment, only when AI interpretation is enabled.
 - Docker, only for the optional disposable database tests and [search benchmark](search-baseline.md).
 
