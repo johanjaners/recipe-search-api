@@ -1,6 +1,6 @@
 # Architecture
 
-Recipe Search is a multilingual recipe-search API and portfolio project. Azure OpenAI can interpret free-text input as normalized recipe ingredients and keywords; PostgreSQL supplies recipes through EF Core, and a deterministic C# ranker produces explainable results. An exact pgvector path is available only through the internal benchmark harness. Model calls are off by default for the unauthenticated runtime. See the [README](../README.md) for the overview and [usage](usage.md) for setup and requests.
+Recipe Search is an ASP.NET Core API for finding recipes from ingredient lists or multilingual free-text queries. When enabled, Azure OpenAI interprets free text; PostgreSQL supplies recipes through EF Core, and deterministic C# scoring ranks them. See the [README](../README.md), [usage](usage.md), [semantic-search notes](semantic-search.md), and [deployment guide](deployment.md).
 
 ## Design decision
 
@@ -111,7 +111,7 @@ sequenceDiagram
     A-->>C: 200 with normalized terms and results
 ```
 
-At startup the API applies pending EF Core migrations before serving requests.
+At startup the API applies EF migrations through `20261212121859_AddAiAttemptQuota`; the vector migration is separate. See [deployment and migrations](deployment.md#migrations).
 
 ## Layers
 
@@ -140,7 +140,7 @@ The Azure OpenAI integration: `AzureChatClient`, `AzureOpenAiQueryInterpretation
 ### Tests
 
 - `tests/RecipeSearch.Tests` holds unit tests for the search service and the ranker, plus the baseline checks.
-- `tests/RecipeSearch.Baseline` is the benchmark harness for the [search comparison](search-baseline.md). It also holds the benchmark-only candidate-filter repository.
+- `tests/RecipeSearch.Baseline` is the harness for the [lexical comparison](search-baseline.md) and [vector retrieval evaluation](semantic-search.md). It also holds the benchmark-only candidate-filter repository.
 
 ## Query interpretation
 
@@ -219,73 +219,13 @@ Matching is case-insensitive substring matching. The score is the sum of all mat
 
 ## Retrieval
 
-The application retrieves every recipe (`GetAllAsync`, ordered by ID) and ranks them in C#. A PostgreSQL candidate filter was compared with this path in a benchmark that kept the same ranker. It returned the same ranked results from far fewer candidates, but combined latency was mixed on the synthetic data, so it stays benchmark-only. See the [benchmark report](search-baseline.md) for the workload, timings, and limits.
+The application retrieves every recipe (`GetAllAsync`, ordered by ID) and ranks them in C#. A PostgreSQL candidate filter was compared with this path using the same ranker; it returned the same ordered results from fewer candidates, but combined latency was mixed, so it remains benchmark-only. See the [search baseline](search-baseline.md) for measurements and limits.
 
-## RS-03B exact vector reference
-
-**Scope**
-- Default API search, ranking, contracts, interpretation, and safety controls are unchanged.
-- Exact cosine retrieval is internal to the benchmark; it adds no HTTP route and makes no startup model calls.
-
-**Compatibility and stored data**
-- Azure adapter reuses `Azure.AI.OpenAI` 2.1.0. EF uses `Pgvector.EntityFrameworkCore` 0.3.0 with Npgsql EF Core 10.0.4; restore resolved Npgsql 10.0.4.
-- Azure deployment and model/version identity are explicit. The adapter accepts `text-embedding-3-small:<version>` or `text-embedding-3-large:<version>` and requests 1,536 dimensions. Deployment identity is supplied by the operator and cannot be verified without a live call.
-- Shared text formatting feeds 1,536-float vectors from persisted recipe rows, not caller-supplied copies. `RecipeEmbeddings` stores each vector with its model identity and SHA-256 input hash; changed text or model identity requires re-embedding. Before committing a generated batch, the backfill locks and revalidates its recipe rows so concurrent edits cannot leave stale vectors.
-- The embedding table uses `RecipeId` as its primary key and a cascading recipe foreign key. Migration does not rewrite existing recipe rows.
-
-```mermaid
-flowchart LR
-    Fixture["Synthetic recipe fixture"] --> RecipeText["RecipeEmbeddingText.ForRecipe<br/>name + raw ingredients"]
-    RecipeText --> Backfill["Bounded backfill<br/>2,016 input cap"]
-    Query["Preinterpreted benchmark query"] --> QueryText["RecipeEmbeddingText.ForQuery<br/>translation + terms"]
-    Backfill --> Provider{"IRecipeEmbeddingGenerator"}
-    QueryText --> Provider
-    Provider --> Fake["SyntheticHashEmbeddingGenerator<br/>default; no model call"]
-    Provider -. "explicit --live-azure only" .-> Adapter["AzureOpenAiEmbeddingGenerator<br/>20 s; zero SDK retries"]
-    Adapter --> Azure["Azure OpenAI embedding deployment"]
-    Fake --> ValidateRecipe["Validate recipe vector<br/>1,536 dimensions; finite; non-zero"]
-    Adapter --> ValidateRecipe
-    Fake --> ValidateQuery["Validate query vector<br/>1,536 dimensions; finite; non-zero"]
-    Adapter --> ValidateQuery
-    ValidateRecipe --> Store[("RecipeEmbeddings<br/>vector + model ID + input hash")]
-    ValidateQuery --> Exact["Exact cosine scan<br/>distance, then RecipeId"]
-    Store --> Exact
-    Exact --> Report["Top 5 IDs + distances"]
-```
-
-**Backfill and retrieval**
-- Backfill sorts fixture input, loads canonical recipes from PostgreSQL, skips unchanged model/hash pairs, and commits batches transactionally. It locks and verifies source rows at commit to reject concurrent edits or deletions. Limits: 2,016 recipe provider inputs per run including retries, batch size 64, concurrency 4, one retry for transient failures.
-- Caller cancellation propagates. Each backfill request has a 30-second deadline; Azure requests have a 20-second deadline and SDK retries are disabled. Provider timeouts and transient errors receive at most one retry within the input budget. Failed batch entities are detached so persisted state can be reread on retry; prior committed batches remain.
-- Exact retrieval orders by cosine distance, then recipe ID; it has no ANN index. Zero, non-finite, wrong-dimension, and incompatible-model vectors fail explicitly.
-- The live Azure option reserves one retry per selected recipe, requires all labeled recipes, and additionally makes one embedding request for each of the 12 benchmark queries. No live-model requests were made. Do not run it until the owner approves deployment, model/version, access, and a hard usage/spend budget.
-
-**Migration and CI**
-- Migration `20261219231448_AddRecipeEmbeddings` creates the `vector` extension if needed and adds a separate table. Rollback drops only that table, leaving the database-wide extension installed.
-- Startup creates the EF history table if needed, begins a transaction, and acquires the provider migration lock before reading migration history. It migrates only through `20261212121859_AddAiAttemptQuota`, never applies or rolls back the vector migration, and refuses to run if later migrations exist without that boundary. This serializes startup instances with EF migrators and prevents a stale history read from rolling back a concurrently applied vector migration. Adding later automatic migrations requires revisiting this explicit boundary. The vector migration must be applied separately after owner approval, using an identity with permission to install the extension or after owner preinstallation. On the hosted Neon PostgreSQL 18.7 databases (2026-12-20), pgvector 0.8.7 is a trusted extension. The inspected database owner role (a `neon_superuser` member) can apply the migration: it did so on a separate synthetic development database, and read-only checks show the same rights in production. Production still lacks the vector migration. The application runtime identity was not inspected, and startup does not need these rights.
-- PR CI reuses upstream `pgvector/pgvector:pg17`, pinned by digest. Its disposable `recipe_test` superuser is test-only, not a runtime-role recommendation. See the [search report](search-baseline.md) for measurements and verification detail.
-
-## Deployment dependencies
-
-```mermaid
-flowchart LR
-    GH["GitHub Actions (push to main)"] -->|publish and deploy| AS["Azure App Service"]
-    U["Client or Swagger UI"] --> AS
-    AS --> PG[("PostgreSQL")]
-    AS -. "when AI opt-in is enabled" .-> AO["Azure OpenAI deployment"]
-```
-
-- **Azure App Service** hosts the API. A push to `main` builds, publishes, and deploys it with the workflow in `.github/workflows/main_recipe-search-api.yml`.
-- **PostgreSQL** stores recipes. The connection string is read from `ConnectionStrings:DefaultConnection`, and startup fails if it is missing.
-- **Azure OpenAI** needs `AzureOpenAI:Endpoint`, `AzureOpenAI:ApiKey`, and `AzureOpenAI:DeploymentName`.
-- The internal live-embedding benchmark additionally requires `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` and `AZURE_OPENAI_EMBEDDING_MODEL_ID`; it requires an explicit confirmation flag and is restricted to a loopback disposable database.
-
-Pull requests to `main` run a Release build and test through `.github/workflows/pr-validation.yml`.
+Exact pgvector retrieval is also benchmark-only and is not part of the HTTP request flow. Its embeddings, storage lifecycle, and retrieval behavior are documented in [semantic search](semantic-search.md).
 
 ## Current limitations
 
 - Retrieval loads the full recipe set before ranking.
-- The default API remains lexical and rule-based; the exact vector path is benchmark-only and has no production relevance claim.
+- The default API remains lexical and rule-based; the exact vector path has no live-model relevance evidence or production relevance claim.
 - Exclusions in a query are not enforced.
 - Azure OpenAI interpretation is opt-in for the unauthenticated runtime; deterministic interpretation is used when it is off or unavailable.
-
-Proposed next steps, not implemented: run an approved Azure embedding evaluation, then consider hybrid retrieval or indexing only from measured evidence.
