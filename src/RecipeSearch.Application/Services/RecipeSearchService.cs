@@ -31,10 +31,23 @@ public class RecipeSearchService(
             return (interpretedQuery, rankedResults);
         }
 
-        // RRF decides the order; Score keeps its lexical meaning, so vector-only candidates score 0.
+        // RRF decides the order over the lexical top-N only; Score keeps its lexical meaning, so vector
+        // candidates outside that shortlist are scored separately and score 0 only without a lexical match.
         var lexicalScores = rankedResults
             .DistinctBy(result => result.Recipe.Id, StringComparer.Ordinal)
             .ToDictionary(result => result.Recipe.Id, result => result.Score, StringComparer.Ordinal);
+        var unscoredCandidates = vectorCandidates
+            .Where(recipe => !lexicalScores.ContainsKey(recipe.Id))
+            .DistinctBy(recipe => recipe.Id, StringComparer.Ordinal)
+            .ToList();
+        if (unscoredCandidates.Count > 0)
+        {
+            foreach (var result in recipeRankingService.Rank(unscoredCandidates, interpretedQuery, unscoredCandidates.Count))
+            {
+                lexicalScores[result.Recipe.Id] = result.Score;
+            }
+        }
+
         var fused = ReciprocalRankFusion.Fuse(rankedResults.Select(result => result.Recipe), vectorCandidates, query.Top)
             .Select(result => new RankedRecipeResult
             {

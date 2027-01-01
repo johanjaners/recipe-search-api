@@ -156,6 +156,37 @@ public class RecipeSearchServiceTests
     }
 
     [Fact]
+    public async Task SearchAsync_VectorCandidateBelowLexicalTop_KeepsLexicalScoreWithoutJoiningShortlist()
+    {
+        var recipes = new List<Recipe>
+        {
+            new() { Id = "a", Name = "Beef Stew", Ingredients = ["beef"] },
+            new() { Id = "b", Name = "Beef Tacos", Ingredients = ["beef"] },
+            new() { Id = "c", Name = "Chili", Ingredients = ["beef"] },
+            new() { Id = "d", Name = "Lasagna", Ingredients = ["ground beef"] },
+            new() { Id = "e", Name = "Pancakes", Ingredients = ["flour"] }
+        };
+        var interpretation = new Mock<IQueryInterpretationService>();
+        interpretation.Setup(x => x.InterpretAsync(It.IsAny<RecipeSearchQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new InterpretedQuery { Ingredients = ["beef"] });
+        var repository = new Mock<IRecipeRepository>();
+        repository.Setup(x => x.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(recipes);
+        var vectorSearch = new Mock<IRecipeVectorCandidateSearch>();
+        vectorSearch.Setup(x => x.FindCandidatesAsync(
+                It.IsAny<InterpretedQuery>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([recipes[3], recipes[4]]);
+        var service = new RecipeSearchService(
+            repository.Object, interpretation.Object, new RecipeRankingService(), vectorSearch.Object);
+
+        var (_, results) = await service.SearchAsync(new RecipeSearchQuery { Top = 3 });
+
+        // Lexical top 3 is a, b, c; d ranks fourth lexically (score 4) and enters through vector rank 1.
+        // Had d joined the lexical shortlist, its fused score would exceed a's.
+        Assert.Equal(["a", "d", "b"], results.Select(result => result.Recipe.Id));
+        Assert.Equal([8, 4, 8], results.Select(result => result.Score));
+    }
+
+    [Fact]
     public async Task SearchAsync_WithoutVectorCandidates_ReturnsLexicalResultsUnchanged()
     {
         var lexical = new List<RankedRecipeResult>
